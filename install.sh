@@ -248,7 +248,7 @@ if [ "$NO_HOOKS" -eq 0 ]; then
     echo "[dry-run] merge hooks into ${HOOKS_FILE} (with_t3=${WITH_T3})"
   else
     python3 - "$HOOKS_FILE" "$BIN_DIR" "$WITH_T3" <<'PY'
-import json, pathlib, shutil, sys, time
+import json, pathlib, shlex, shutil, sys, time
 
 hooks_path = pathlib.Path(sys.argv[1])
 bin_dir = pathlib.Path(sys.argv[2])
@@ -261,11 +261,12 @@ if hooks_path.is_file():
 else:
     data = {}
 
+hook_bin = shlex.quote(str(bin_dir / "agy-hook"))
 data["agy-superpowers"] = {
     "SessionStart": [
         {
             "type": "command",
-            "command": f"{bin_dir}/agy-hook session-start",
+            "command": f"{hook_bin} session-start",
             "timeout": 5,
         }
     ],
@@ -275,7 +276,7 @@ data["agy-superpowers"] = {
             "hooks": [
                 {
                     "type": "command",
-                    "command": f"{bin_dir}/agy-hook pre-tool",
+                    "command": f"{hook_bin} pre-tool",
                     "timeout": 5,
                 }
             ],
@@ -285,22 +286,24 @@ data["agy-superpowers"] = {
 
 if with_t3:
     data.pop("agy-high-context-compact", None)
+    t3_bin = shlex.quote(str(bin_dir / "t3-antigravity-idle-compact"))
     data["t3-high-context-compact"] = {
         "Stop": [
             {
                 "type": "command",
-                "command": f"{bin_dir}/t3-antigravity-idle-compact --stop-hook",
+                "command": f"{t3_bin} --stop-hook",
                 "timeout": 5,
             }
         ]
     }
 else:
     data.pop("t3-high-context-compact", None)
+    agy_bin = shlex.quote(str(bin_dir / "agy-idle-compact"))
     data["agy-high-context-compact"] = {
         "Stop": [
             {
                 "type": "command",
-                "command": f"{bin_dir}/agy-idle-compact --stop-hook --immediate-delay 240 --hard-tokens 650000",
+                "command": f"{agy_bin} --stop-hook --immediate-delay 240 --hard-tokens 650000",
                 "timeout": 5,
             }
         ]
@@ -347,6 +350,7 @@ if [ "$NO_SCHEDULER" -eq 0 ]; then
     else
       python3 - "${REPO_DIR}/launchd/com.antigravitykit.idle-compact.plist.tmpl" "$LAUNCHD_PLIST" "$LAUNCHD_LABEL" "$BIN_DIR" "$HOME" "$WITH_T3" "$GEMINI_CONFIG" <<'PY'
 import pathlib, sys
+from xml.sax.saxutils import escape as xml_escape
 
 tmpl_path, out_path, label, bin_dir, home, with_t3, gemini_config = sys.argv[1:]
 tmpl = pathlib.Path(tmpl_path).read_text(encoding="utf-8")
@@ -372,12 +376,12 @@ else:
     ]
 
 env_xml = "\n".join(
-    f"    <key>{k}</key>\n    <string>{v}</string>" for k, v in envs
+    f"    <key>{xml_escape(k)}</key>\n    <string>{xml_escape(v)}</string>" for k, v in envs
 )
 rendered = (
-    tmpl.replace("__LABEL__", label)
-    .replace("__EXEC_PATH__", exec_path)
-    .replace("__HOME__", home)
+    tmpl.replace("__LABEL__", xml_escape(label))
+    .replace("__EXEC_PATH__", xml_escape(exec_path))
+    .replace("__HOME__", xml_escape(home))
     .replace("__ENV_ENTRIES__", env_xml)
 )
 pathlib.Path(out_path).write_text(rendered, encoding="utf-8")

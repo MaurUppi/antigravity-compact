@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/vittoriocompagno/antigravity-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/vittoriocompagno/antigravity-kit/actions/workflows/ci.yml)
 
-Lifecycle hooks, deterministic shell guardrails, dual-threshold idle/high-context compaction, and optional local output compression for Antigravity (Gemini).
+Lifecycle hooks, deterministic shell guardrails, multi-tier idle/high-context compaction, and optional local output compression for Antigravity (Gemini).
 
 Works standalone with `agy` CLI, Antigravity 2.0, and Antigravity IDE (no T3 Code required), on both Linux (`systemd`) and macOS (`launchd`). Automatically switches to the T3 Code compaction backend and multi-account instance sync when T3 Code is detected.
 
@@ -14,17 +14,17 @@ Measured on real daily Antigravity sessions (Gemini 4 Neon / Hydrogen):
 
 - **Baseline overhead:** a fresh Antigravity thread already starts around 16k-26k tokens (system prompt, tool declarations, rules, skills). Compacting under ~100k burns output tokens and drops fresh working memory for almost no gain.
 - **150k idle / 15 min:** catches growing threads before Gemini's 200k long-context cost jump while staying out of your way during active back-and-forth.
-- **400k immediate (end-of-turn):** once a live thread crosses 400k, every multi-tool turn carries massive input weight and quality starts sliding. A lightweight `Stop` hook (~95 ms) schedules a 3-second delayed `/compact` right after the turn finishes; if you already typed your next prompt, it skips cleanly.
+- **400k cache-aware delay (240s) + 650k hard ceiling (3s):** once a live thread crosses 400k, the `Stop` hook schedules a 240-second delayed `/compact` so warm Prompt Cache can expire naturally instead of forcing a cold re-prefill during active back-and-forth; if you send a new prompt in the meantime, it skips cleanly. If context reaches the 650k hard ceiling, it triggers a 3-second delayed `/compact` immediately.
 - **Optional local shell shrink:** on verbose command output (`journalctl`, test runners, build logs), local `caveman-engine` compression measured `11,275 -> 1,036` tokens (`-91%`) with byte-exact recovery via `caveman_retrieve('ccr_...')` and zero OAuth proxy.
 
 ## What is included
 
 ### Core (works with any Antigravity setup, standalone or T3 Code)
 
-1. **Dual-threshold idle and high-context compaction**
-   - **Standalone (`bin/agy-idle-compact`):** reads Antigravity's native store (`~/.gemini/<app_data_dir>/conversation_summaries.db`, `brain/<id>/.system_generated/logs/transcript.jsonl`, `annotations/<id>.pbtxt`) and triggers a native `SYSTEM CHECKPOINT` via `agy acp --stdio` (`initialize` -> `session/load` -> `session/prompt "/compact"`).
+1. **Multi-tier idle and high-context compaction**
+   - **Standalone (`bin/agy-idle-compact`):** reads Antigravity's native store (`~/.gemini/<app_data_dir>/conversation_summaries.db`, `brain/<id>/.system_generated/logs/transcript.jsonl`, `annotations/<id>.pbtxt`, supporting comma-separated dirs such as `antigravity,antigravity-cli`) and triggers a native `SYSTEM CHECKPOINT` via `agy acp --stdio` (`initialize` -> `session/load` -> `session/prompt "/compact ..."`), with optional custom compaction instructions, retry backoff, and a consecutive checkpoint circuit breaker.
    - **T3 Code (`bin/t3-antigravity-idle-compact`):** auto-selected when `~/.t3/userdata/` exists; reads `statev2.sqlite` (respecting `settledAt`, `snoozedUntil`, and active subagents) and sends `/compact` via `t3 thread send`.
-   - Scheduled every 2 minutes via `systemd` user timer on Linux or `launchd` LaunchAgent on macOS, plus the 3-second `Stop` hook for `>= 400k` turns.
+   - Scheduled every 2 minutes via `systemd` user timer on Linux or `launchd` LaunchAgent on macOS, plus the `Stop` hook (`240s` cache-aware delay at `>= 400k` and `3s` immediate compaction at `>= 650k` hard ceiling).
 
 2. **Deterministic guardrails for `full-access` (`bin/agy-hook pre-tool`)**
    Enforced in code before `run_command` executes:
