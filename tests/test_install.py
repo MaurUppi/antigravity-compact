@@ -96,8 +96,10 @@ class TestInstallAndTemplates(unittest.TestCase):
                 env=env, check=True, capture_output=True,
             )
             bin_path = home_path / ".local" / "bin" / "agy-idle-compact"
+            report_bin_path = home_path / ".local" / "bin" / "agy-compact-report"
             inst_path = cfg_dir / "agy-compact-instructions.txt"
             self.assertFalse(bin_path.exists())
+            self.assertFalse(report_bin_path.exists())
             self.assertFalse(inst_path.exists())
             self.assertEqual(json.loads(hooks_path.read_text(encoding="utf-8")), existing_hooks)
 
@@ -107,6 +109,7 @@ class TestInstallAndTemplates(unittest.TestCase):
                 env=env, check=True, capture_output=True,
             )
             self.assertTrue(bin_path.is_file() and os.access(bin_path, os.X_OK))
+            self.assertTrue(report_bin_path.is_file() and os.access(report_bin_path, os.X_OK))
             self.assertFalse((home_path / ".local" / "bin" / "agy-hook").exists())
             self.assertTrue(inst_path.is_file())
             self.assertEqual(
@@ -134,6 +137,7 @@ class TestInstallAndTemplates(unittest.TestCase):
             )
             self.assertIn("antigravity-compact status (", st.stdout)
             self.assertIn("[ok] agy-idle-compact", st.stdout)
+            self.assertIn("[ok] agy-compact-report", st.stdout)
             self.assertIn("[ok] agy-high-context-compact", st.stdout)
             self.assertIn("[ok] agy-compact-instructions.txt", st.stdout)
             for removed in ("agy-hook", "agy-superpowers", "Work Efficiently", "caveman-engine"):
@@ -153,6 +157,7 @@ class TestInstallAndTemplates(unittest.TestCase):
                 env=env, check=True, capture_output=True,
             )
             self.assertFalse(bin_path.exists())
+            self.assertFalse(report_bin_path.exists())
             self.assertEqual(inst_path.read_text(encoding="utf-8"), "custom instructions\n")
             self.assertEqual(gemini_md.read_text(encoding="utf-8"), "# user rules\n")
             hooks_after = json.loads(hooks_path.read_text(encoding="utf-8"))

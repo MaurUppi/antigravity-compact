@@ -32,10 +32,26 @@ python3 -W error::ResourceWarning -m unittest discover -s tests -t .
 ./install.sh --status
 ```
 
-Verify candidate selection without modifying any conversation:
+Verify candidate selection without modifying any conversation, or review post-hoc compaction metrics:
 
 ```bash
 ~/.local/bin/agy-idle-compact --dry-run --verbose
+~/.local/bin/agy-compact-report --days 7
+```
+
+## Post-hoc analysis (`agy-compact-report`)
+
+`agy-compact-report` is a read-only analyzer installed alongside `agy-idle-compact`. It cross-references `state.json`, the scheduler log, and native `transcript_full.jsonl` / `transcript.jsonl` files to report:
+
+- **Run health**: status counts (`ok` / `error` / `warn_no_checkpoint` / `started`), retries, duration, and log skip reasons.
+- **Compaction savings**: `tokensBefore -> tokensAfter`, reduction percentage, and low-saving alerts (`after / before > 50%`).
+- **Timing diagnostics**: premature compactions (user returns within `300s`), dormant compactions (no user follow-up after `24h`), and concrete tuning recommendations.
+- **Instruction quality audit**: detects language drift (`zh->en` or `en->zh`), forbidden phrasing from rule 4, and `<summary>` size.
+
+```bash
+~/.local/bin/agy-compact-report --days 7
+~/.local/bin/agy-compact-report --days 14 --json
+~/.local/bin/agy-compact-report --cid <conversation_id>
 ```
 
 ### Installer options
@@ -75,6 +91,7 @@ Optional environment variable fallbacks (`AGY_APP_DATA_DIR`, `AGY_COMPACT_*`, `A
 
 ```text
 bin/agy-idle-compact                                     # Core compaction engine + Stop hook
+bin/agy-compact-report                                   # Read-only post-hoc analyzer & tuning report
 examples/agy-compact-instructions.txt                    # Default 7-rule <summary> instructions
 examples/hooks.json                                      # Minimal Stop hook example
 launchd/com.antigravitycompact.idle-compact.plist.tmpl   # macOS LaunchAgent template
@@ -83,6 +100,7 @@ systemd/agy-idle-compact.timer                           # Linux systemd user ti
 install.sh                                               # Installer, status check, and uninstaller
 tests/test_agy_idle_compact.py                           # Compaction engine unit tests
 tests/test_install.py                                    # Installer and template unit tests
+tests/test_report.py                                     # Post-hoc report unit tests
 ```
 
 ## License

@@ -58,11 +58,13 @@ if [ "$STATUS" -eq 1 ]; then
   echo "antigravity-compact status (${OS_NAME})"
   echo ""
   echo "Binary (${BIN_DIR}):"
-  if [ -x "${BIN_DIR}/agy-idle-compact" ]; then
-    echo "  [ok] agy-idle-compact"
-  else
-    echo "  [--] agy-idle-compact (not installed)"
-  fi
+  for bin_name in agy-idle-compact agy-compact-report; do
+    if [ -x "${BIN_DIR}/${bin_name}" ]; then
+      echo "  [ok] ${bin_name}"
+    else
+      echo "  [--] ${bin_name} (not installed)"
+    fi
+  done
 
   echo ""
   echo "Hooks (${HOOKS_FILE}):"
@@ -132,7 +134,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
     "$LEGACY_LAUNCHD_PLIST" \
     "${SYSTEMD_DIR}/agy-idle-compact.service" \
     "${SYSTEMD_DIR}/agy-idle-compact.timer" \
-    "${BIN_DIR}/agy-idle-compact"; do
+    "${BIN_DIR}/agy-idle-compact" \
+    "${BIN_DIR}/agy-compact-report"; do
     if [ -e "$f" ] || [ -L "$f" ]; then
       run rm -f "$f"
     fi
@@ -161,6 +164,7 @@ fi
 
 run mkdir -p "$BIN_DIR"
 run install -m 0755 "${REPO_DIR}/bin/agy-idle-compact" "${BIN_DIR}/agy-idle-compact"
+run install -m 0755 "${REPO_DIR}/bin/agy-compact-report" "${BIN_DIR}/agy-compact-report"
 
 run mkdir -p "$GEMINI_CONFIG"
 if [ ! -f "$INSTRUCTIONS_FILE" ]; then
