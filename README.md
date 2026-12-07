@@ -54,13 +54,27 @@ Verify candidate selection without modifying any conversation, or review post-ho
 ~/.local/bin/agy-compact-report --cid <conversation_id>
 ```
 
+| Report CLI flag | Default | Purpose |
+| --- | --- | --- |
+| `--days` | `7` | Lookback window in days (`0` includes all history) |
+| `--cid` | *(unset)* | Inspect the latest `CHECKPOINT` and `<summary>` of a single conversation |
+| `--json` | `false` | Emit structured JSON instead of human-readable text |
+| `--app-data-dir` | `antigravity,antigravity-cli` | Comma-separated store dir(s) under `~/.gemini/` to include |
+| `--gemini-dir` | `~/.gemini` | Root Gemini directory |
+| `--state-file` | `~/.local/state/agy-idle-compact/state.json` | Path to compaction state ledger |
+| `--log-file` | `~/Library/Logs/com.antigravitycompact.idle-compact.log` | Path to scheduler log file |
+| `--premature-sec` | `300` | Classify a compaction as premature if the user replies within this many seconds |
+| `--dormant-hours` | `24` | Classify a compaction as dormant if no user reply arrives after this many hours |
+| `--low-saving-ratio` | `0.50` | Flag a compaction as low-saving when `tokensAfter / tokensBefore` exceeds this ratio |
+| `--max-samples` | `10` | Maximum number of sample rows printed per alert category |
+
 ### Installer options
 
-- `./install.sh --status` (alias: `--check`): inspect installed binary, `hooks.json` entry, instructions file, and `launchd` / `systemd` scheduler state.
+- `./install.sh --status` (alias: `--check`): inspect installed binaries (`agy-idle-compact`, `agy-compact-report`), `hooks.json` entry, instructions file, and `launchd` / `systemd` scheduler state.
 - `./install.sh --dry-run`: preview all planned actions without modifying files.
 - `./install.sh --no-scheduler` (alias: `--no-systemd`): skip `launchd` / `systemd` setup.
 - `./install.sh --no-hooks`: skip merging `agy-high-context-compact` into `~/.gemini/config/hooks.json`.
-- `./install.sh --uninstall`: remove installed binary, scheduler units (including legacy `com.antigravitykit.idle-compact` plist), and `agy-high-context-compact` from `hooks.json`. User-customized `~/.gemini/config/agy-compact-instructions.txt` is preserved.
+- `./install.sh --uninstall`: remove installed binaries (`agy-idle-compact`, `agy-compact-report`), scheduler units (including legacy `com.antigravitykit.idle-compact` plist), and `agy-high-context-compact` from `hooks.json`. User-customized `~/.gemini/config/agy-compact-instructions.txt` is preserved.
 
 ## Configuration (CLI flags, no shell env required)
 
@@ -82,10 +96,12 @@ All defaults are passed directly via CLI flags in `launchd` (`~/Library/LaunchAg
 | `--instructions-file` | `~/.gemini/config/agy-compact-instructions.txt` | File containing custom `/compact` instructions (auto-loaded if present) |
 | `--instructions` | *(unset)* | Inline custom `/compact` instructions (`--instructions-file` takes precedence) |
 | `--conversation` | *(unset)* | Target a specific conversation ID manually (bypasses idle window and checkpoint cap) |
+| `--stop-hook` | `false` | Run as Antigravity `Stop` hook (reads hook payload from stdin) |
+| `--expected-step` | *(unset)* | Skip delayed compaction if the conversation advanced past this step index |
 | `--dry-run` | `false` | Inspect candidates without running `/compact` |
 | `--verbose` / `-v` | `false` | Log skipped conversations and details |
 
-Optional environment variable fallbacks (`AGY_APP_DATA_DIR`, `AGY_COMPACT_*`, `AGY_BIN`, `AGY_COMPACT_TIMEOUT_SEC`, `XDG_STATE_HOME`) remain supported for automation, with CLI flags taking precedence.
+Optional environment variable fallbacks (`AGY_GEMINI_DIR`, `AGY_APP_DATA_DIR`, `AGY_COMPACT_*`, `AGY_BIN`, `AGY_COMPACT_TIMEOUT_SEC`, `XDG_STATE_HOME`) remain supported for automation, with CLI flags taking precedence.
 
 ## Repository layout
 
