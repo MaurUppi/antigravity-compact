@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idle and high-context compaction for standalone Antigravity (no T3 Code).
+"""Idle and high-context compaction for standalone Antigravity.
 
 Reads Antigravity's native local store across one or more app-data dirs:
   - <gemini_dir>/<app_data_dir>/conversation_summaries.db
@@ -9,16 +9,16 @@ Reads Antigravity's native local store across one or more app-data dirs:
 Triggers a real native SYSTEM CHECKPOINT compaction via `agy acp --stdio`
 (`initialize` -> `session/load` -> `session/prompt "/compact ..."`).
 
-Defaults (override via env or CLI flags):
-  - AGY_APP_DATA_DIR=antigravity-cli    (comma-separated app-data dirs)
-  - AGY_COMPACT_MIN_TOKENS=150000       (idle compaction threshold)
-  - AGY_COMPACT_IMMEDIATE_TOKENS=400000 (delayed high-context threshold)
-  - AGY_COMPACT_IMMEDIATE_DELAY_SEC=3   (delay before immediate compact; Stop hook uses 240)
-  - AGY_COMPACT_HARD_TOKENS=0           (hard threshold bypassing idle delay; 0 disables)
-  - AGY_COMPACT_MIN_IDLE_SEC=900        (15 min)
-  - AGY_COMPACT_MAX_IDLE_SEC=3600       (60 min cap; 0 disables)
-  - AGY_COMPACT_MAX_CHECKPOINTS=3       (per-conversation circuit breaker; 0 disables)
-  - AGY_COMPACT_INSTRUCTIONS_FILE       (optional custom /compact instructions file)
+Built-in defaults (configure via CLI flags; env vars are optional fallbacks):
+  - --app-data-dir      antigravity,antigravity-cli (AGY_APP_DATA_DIR)
+  - --min-tokens        150000 (AGY_COMPACT_MIN_TOKENS)
+  - --immediate-tokens  400000 (AGY_COMPACT_IMMEDIATE_TOKENS)
+  - --immediate-delay   240    (AGY_COMPACT_IMMEDIATE_DELAY_SEC)
+  - --hard-tokens       650000 (AGY_COMPACT_HARD_TOKENS; 0 disables)
+  - --min-idle          900    (AGY_COMPACT_MIN_IDLE_SEC)
+  - --max-idle          3600   (AGY_COMPACT_MAX_IDLE_SEC; 0 disables)
+  - --max-checkpoints   3      (AGY_COMPACT_MAX_CHECKPOINTS; 0 disables)
+  - --instructions-file        (AGY_COMPACT_INSTRUCTIONS_FILE)
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ def _safe_float(val: object, default: float = 0.0) -> float:
 
 HOME = Path.home()
 DEFAULT_GEMINI_DIR = Path(os.environ.get("AGY_GEMINI_DIR", HOME / ".gemini"))
-DEFAULT_APP_DATA_DIR = os.environ.get("AGY_APP_DATA_DIR", "antigravity-cli")
+DEFAULT_APP_DATA_DIR = os.environ.get("AGY_APP_DATA_DIR", "antigravity,antigravity-cli")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "agy-idle-compact"
 STATE_FILE = STATE_DIR / "state.json"
 LOCK_FILE = STATE_DIR / "lock"
@@ -72,8 +72,8 @@ AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(HOME / ".local
 
 DEFAULT_MIN_TOKENS = _env_int("AGY_COMPACT_MIN_TOKENS", 150000)
 DEFAULT_IMMEDIATE_TOKENS = _env_int("AGY_COMPACT_IMMEDIATE_TOKENS", 400000)
-DEFAULT_IMMEDIATE_DELAY_SEC = _env_int("AGY_COMPACT_IMMEDIATE_DELAY_SEC", 3)
-DEFAULT_HARD_TOKENS = _env_int("AGY_COMPACT_HARD_TOKENS", 0)
+DEFAULT_IMMEDIATE_DELAY_SEC = _env_int("AGY_COMPACT_IMMEDIATE_DELAY_SEC", 240)
+DEFAULT_HARD_TOKENS = _env_int("AGY_COMPACT_HARD_TOKENS", 650000)
 DEFAULT_MIN_IDLE_SEC = _env_int("AGY_COMPACT_MIN_IDLE_SEC", 900)
 DEFAULT_MAX_IDLE_SEC = _env_int("AGY_COMPACT_MAX_IDLE_SEC", 3600)
 DEFAULT_MAX_CHECKPOINTS = _env_int("AGY_COMPACT_MAX_CHECKPOINTS", 3)
@@ -505,8 +505,8 @@ def schedule_delayed_compact(
     ]
     if expected_step is not None:
         args.extend(["--expected-step", str(expected_step)])
-    if instructions:
-        args.extend(["--instructions", instructions])
+    if instructions is not None:
+        args.append(f"--instructions={instructions}")
     if instructions_file is not None:
         args.extend(["--instructions-file", instructions_file])
     if shutil.which("systemd-run"):

@@ -1,30 +1,9 @@
 {
-  "agy-superpowers": {
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "~/.local/bin/agy-hook session-start",
-        "timeout": 5
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "~/.local/bin/agy-hook pre-tool",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
   "agy-high-context-compact": {
     "Stop": [
       {
         "type": "command",
-        "command": "~/.local/bin/agy-idle-compact --stop-hook",
+        "command": "~/.local/bin/agy-idle-compact --stop-hook --app-data-dir antigravity,antigravity-cli --immediate-delay 240 --hard-tokens 650000 --max-checkpoints 3",
         "timeout": 5
       }
     ]

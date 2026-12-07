@@ -3,12 +3,4 @@ Description=Idle and high-context compaction for standalone Antigravity conversa
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/agy-idle-compact --verbose
-Environment=AGY_APP_DATA_DIR=antigravity,antigravity-cli
-Environment=AGY_COMPACT_MIN_TOKENS=150000
-Environment=AGY_COMPACT_IMMEDIATE_TOKENS=400000
-Environment=AGY_COMPACT_IMMEDIATE_DELAY_SEC=240
-Environment=AGY_COMPACT_HARD_TOKENS=650000
-Environment=AGY_COMPACT_MIN_IDLE_SEC=900
-Environment=AGY_COMPACT_MAX_IDLE_SEC=3600
-Environment=AGY_COMPACT_MAX_CHECKPOINTS=3
+ExecStart=%h/.local/bin/agy-idle-compact --verbose --app-data-dir antigravity,antigravity-cli --min-tokens 150000 --immediate-tokens 400000 --immediate-delay 240 --hard-tokens 650000 --min-idle 900 --max-idle 3600 --max-checkpoints 3

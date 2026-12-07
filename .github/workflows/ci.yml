@@ -22,9 +22,8 @@ jobs:
       - name: Syntax checks
         run: |
           bash -n install.sh
-          python3 -m py_compile bin/agy-hook bin/agy-idle-compact bin/t3-antigravity-idle-compact bin/t3-antigravity-sync-instances
+          python3 -m py_compile bin/agy-idle-compact
           python3 -m json.tool examples/hooks.json > /dev/null
-          python3 -m json.tool examples/hooks-t3.json > /dev/null
 
       - name: Unit tests
         run: python3 -W error::ResourceWarning -m unittest discover -s tests -t . -v

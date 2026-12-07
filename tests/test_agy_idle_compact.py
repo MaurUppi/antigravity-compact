@@ -128,8 +128,19 @@ class TestStandaloneIdleCompact(unittest.TestCase):
             self.assertEqual({c["conversationId"] for c in cands}, {"c-idle-ok", "c-imm-ok"})
 
     def test_parse_app_data_dirs_dedup_order_and_default(self):
-        mod = load_module("agy_idle_compact")
-        self.assertEqual(mod.DEFAULT_APP_DATA_DIR, "antigravity-cli")
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in (
+                "AGY_APP_DATA_DIR", "AGY_COMPACT_IMMEDIATE_DELAY_SEC",
+                "AGY_COMPACT_HARD_TOKENS", "AGY_COMPACT_MAX_CHECKPOINTS",
+            )
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            mod = load_module("agy_idle_compact_defaults")
+        self.assertEqual(mod.DEFAULT_APP_DATA_DIR, "antigravity,antigravity-cli")
+        self.assertEqual(mod.DEFAULT_IMMEDIATE_DELAY_SEC, 240)
+        self.assertEqual(mod.DEFAULT_HARD_TOKENS, 650000)
+        self.assertEqual(mod.DEFAULT_MAX_CHECKPOINTS, 3)
         self.assertEqual(
             mod.parse_app_data_dirs(" antigravity , antigravity-cli , antigravity , "),
             ["antigravity", "antigravity-cli"],
@@ -583,15 +594,15 @@ for line in sys.stdin:
             sched.assert_called_once()
             self.assertEqual(sched.call_args.kwargs.get("instructions"), "keep sha")
 
-            # Verify schedule_delayed_compact appends --instructions
-            with mock.patch.object(mod.shutil, "which", return_value=None), \
-                 mock.patch.object(mod.subprocess, "Popen") as popen:
-                mod.schedule_delayed_compact(
-                    "c1", 650000, base, "antigravity", delay_sec=3, instructions="keep sha",
-                )
-            cmd = popen.call_args.args[0]
-            self.assertIn("--instructions", cmd)
-            self.assertIn("keep sha", cmd)
+            # Verify schedule_delayed_compact uses --instructions=<val> (supports leading '-' and '')
+            for inst_val in ("keep sha", "-leading-dash", ""):
+                with mock.patch.object(mod.shutil, "which", return_value=None), \
+                     mock.patch.object(mod.subprocess, "Popen") as popen:
+                    mod.schedule_delayed_compact(
+                        "c1", 650000, base, "antigravity", delay_sec=3, instructions=inst_val,
+                    )
+                cmd = popen.call_args.args[0]
+                self.assertIn(f"--instructions={inst_val}", cmd)
 
     def test_stop_hook_multi_dir_probe_and_malformed_payload(self):
         mod = load_module("agy_idle_compact")
@@ -687,7 +698,7 @@ for line in sys.stdin:
         with mock.patch.dict(os.environ, {"AGY_COMPACT_MIN_TOKENS": "", "AGY_COMPACT_HARD_TOKENS": "bad-int"}):
             mod = load_module("agy_idle_compact_bad_env")
         self.assertEqual(mod.DEFAULT_MIN_TOKENS, 150000)
-        self.assertEqual(mod.DEFAULT_HARD_TOKENS, 0)
+        self.assertEqual(mod.DEFAULT_HARD_TOKENS, 650000)
 
         self.assertEqual(
             mod.parse_app_data_dirs("../etc, a/b, c\\d, ., .., antigravity, antigravity-cli"),
