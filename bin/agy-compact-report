@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import time
@@ -38,14 +39,19 @@ SKIP_PREFIXES = (
 
 
 def _safe_num(val: object, typ: type, default: int | float) -> int | float:
-    try:
-        return typ(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    if isinstance(val, bool):
         return default
+    try:
+        out = typ(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if isinstance(out, float) and not math.isfinite(out):
+        return default
+    return out
 
 
 def _is_safe_segment(seg: str) -> bool:
-    return bool(seg) and seg not in (".", "..") and "/" not in seg and "\\" not in seg and ".." not in seg
+    return bool(seg) and seg not in (".", "..") and "/" not in seg and "\\" not in seg and ".." not in seg and "\x00" not in seg
 
 
 def parse_app_data_dirs(raw: str) -> list[str]:
@@ -65,8 +71,8 @@ def split_state_key(key: str, default_dirs: list[str]) -> tuple[list[str], str]:
     return (list(default_dirs), key) if _is_safe_segment(key) else ([], "")
 
 
-def parse_timestamp(value: str | None) -> float | None:
-    if not value:
+def parse_timestamp(value: object) -> float | None:
+    if not isinstance(value, str):
         return None
     s = value.strip()
     if not s or s.startswith("0001-"):
@@ -135,11 +141,16 @@ def find_transcript(gemini_dir: Path, app_dirs: list[str], cid: str) -> tuple[st
     if not _is_safe_segment(cid):
         return None, None
     for app_dir in app_dirs:
+        if not _is_safe_segment(app_dir):
+            continue
         logs_dir = gemini_dir / app_dir / "brain" / cid / ".system_generated" / "logs"
-        if _is_safe_segment(app_dir):
-            for fname in ("transcript_full.jsonl", "transcript.jsonl"):
-                if (tp := logs_dir / fname).is_file():
+        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+            tp = logs_dir / fname
+            try:
+                if tp.is_file():
                     return app_dir, tp
+            except OSError:
+                continue
     return None, None
 
 
@@ -170,9 +181,12 @@ def _select_checkpoint_index(rows: list[dict], step_hint: int | None) -> int | N
     if not ckpt_indices:
         return None
     if step_hint is not None:
-        hit = next((i for i in ckpt_indices if isinstance(rows[i].get("step_index"), int) and rows[i]["step_index"] >= step_hint), None)
+        indexed = [(i, rows[i].get("step_index")) for i in ckpt_indices if type(rows[i].get("step_index")) is int]
+        hit = next((i for i, s in indexed if s >= step_hint), None)
         if hit is not None:
             return hit
+        if indexed:
+            return None
     return ckpt_indices[-1]
 
 
@@ -231,12 +245,12 @@ def _extract_quality(rows: list[dict], ckpt_idx: int) -> dict:
     m = SUMMARY_TAG_RE.search(raw)
     summary = (m.group(1) if m else raw).strip()
     user_joined = "\n".join(
-        t for r in rows if r.get("type") == "USER_INPUT"
+        t for r in rows[:ckpt_idx] if r.get("type") == "USER_INPUT"
         for t in (_unwrap_user_input(r.get("content")),) if t and not COMPACT_CMD_RE.match(t)
     )
     user_cjk, sum_cjk = _cjk_ratio(user_joined), _cjk_ratio(summary)
     drift: str | None = None
-    if user_joined:
+    if user_joined and summary:
         if user_cjk >= 0.15 and sum_cjk < 0.05:
             drift = "zh->en"
         elif user_cjk < 0.02 and sum_cjk >= 0.15:
@@ -355,16 +369,24 @@ def build_report(args: argparse.Namespace, now_ts: float) -> dict:
     cutoff_ts = now_ts - args.days * 86400 if args.days > 0 else 0.0
     gemini_dir, app_dirs = args.gemini_dir.expanduser(), parse_app_data_dirs(args.app_data_dir)
     compacted, state_meta = load_state_file(args.state_file.expanduser())
-    entries = [(k, v) for k, v in compacted.items() if cutoff_ts <= 0 or float(_safe_num(v.get("attemptedAt"), float, 0.0)) >= cutoff_ts]
+    app_dir_set = set(app_dirs)
+    entries = [
+        (k, v) for k, v in compacted.items()
+        if (cutoff_ts <= 0 or float(_safe_num(v.get("attemptedAt"), float, 0.0)) >= cutoff_ts)
+        and (":" not in k or k.split(":", 1)[0] in app_dir_set)
+    ]
     log_stats, log_meta = parse_log_file(args.log_file.expanduser(), cutoff_ts)
     analyses: list[dict] = []
     for key, entry in entries:
+        if entry.get("status") != "ok":
+            continue
         cand_dirs, cid = split_state_key(key, app_dirs)
         app_dir, tp = find_transcript(gemini_dir, cand_dirs, cid)
         if not tp:
             continue
         rows = read_transcript_rows(tp)
-        ckpt_idx = _select_checkpoint_index(rows, entry.get("stepCount") if isinstance(entry.get("stepCount"), int) else None)
+        sc = entry.get("stepCount")
+        ckpt_idx = _select_checkpoint_index(rows, sc if type(sc) is int else None)
         if ckpt_idx is None:
             continue
         fallback_ts = float(_safe_num(entry.get("finishedAt") or entry.get("attemptedAt"), float, 0.0)) or None
@@ -402,6 +424,10 @@ def format_cid_text(info: dict) -> str:
     return "\n".join(lines)
 
 
+def _fmt_opt(val: object, suffix: str = "") -> str:
+    return "N/A" if val is None else f"{val}{suffix}"
+
+
 def format_report_text(rep: dict) -> str:
     src, st, lg = rep["sources"], rep["health"]["state"], rep["health"]["log"]
     sv, tm, q = rep["savings"], rep["timing"], rep["quality"]
@@ -411,11 +437,17 @@ def format_report_text(rep: dict) -> str:
         f"=== Antigravity 压缩复盘报告 ({win}) ===",
         f"数据源: state={'OK' if src['stateFile']['valid'] else '缺失/无效'} | log={'OK' if src['logFile']['present'] else '缺失'}",
         f"\n[A] 运行健康度: 共 {st['total']} 条 (ok={sc.get('ok', 0)}, error={sc.get('error', 0)}, warn={sc.get('warn_no_checkpoint', 0)}, started={sc.get('started', 0)})",
-        f"    重试: {st['retriedCount']} 条 / 累计 {st['totalRetries']} 次 | 耗时: 均值 {st['avgDurationSec']}s, 最大 {st['maxDurationSec']}s",
+        f"    重试: {st['retriedCount']} 条 / 累计 {st['totalRetries']} 次 | 耗时: 均值 {_fmt_opt(st['avgDurationSec'], 's')}, 最大 {_fmt_opt(st['maxDurationSec'], 's')}",
         f"    日志: compacting={lg['compacting']}, compacted={lg['compacted']}, issue={lg['compaction_issue']}, warn={lg['warnings']}, skips={lg['skips'] or '无'}",
-        f"\n[B] 压缩收益: 已测 {sv['measuredCount']} 条 | 降幅 均值={sv['avgReductionPct']}%, 最小={sv['minReductionPct']}%, 最大={sv['maxReductionPct']}% | 低收益={sv['lowSavingCount']} 条",
+        f"\n[B] 压缩收益: 已测 {sv['measuredCount']} 条 | 降幅 均值={_fmt_opt(sv['avgReductionPct'], '%')}, 最小={_fmt_opt(sv['minReductionPct'], '%')}, 最大={_fmt_opt(sv['maxReductionPct'], '%')} | 低收益={sv['lowSavingCount']} 条",
+        *[f"    - [低收益] {s['cid']} ({s['appDataDir']}): {s['tokensBefore']:,} -> {s['tokensAfter']:,} (降幅 {_fmt_opt(s['reductionPct'], '%')})"
+          for s in sv["lowSavingSamples"]],
         f"\n[C] 调参诊断: 总计 {tm['total']} 条 | 过早={tm['premature']} ({tm['prematurePct']}%), 沉睡={tm['dormant']} ({tm['dormantPct']}%), 健康={tm['healthy']}, 待观察={tm['pending']}",
-        f"\n[D] 质量体检: 已检 {q['checkedCount']} 条 | 均值 {q['avgSummaryChars']} 字符 / {q['avgOutputTokens']} out_tok | 语言漂移={q['languageDriftCount']}, 禁用措辞={q['forbiddenPhraseCount']}",
+        *[f"    - [过早] {s['cid']} ({s['appDataDir']}): 恢复间隔 {_fmt_opt(s.get('resumeSec'), 's')}" for s in tm["prematureSamples"]],
+        *[f"    - [沉睡] {s['cid']} ({s['appDataDir']}): 恢复间隔 无后续恢复" for s in tm["dormantSamples"]],
+        f"\n[D] 质量体检: 已检 {q['checkedCount']} 条 | 均值 {_fmt_opt(q['avgSummaryChars'])} 字符 / {_fmt_opt(q['avgOutputTokens'])} out_tok | 语言漂移={q['languageDriftCount']}, 禁用措辞={q['forbiddenPhraseCount']}",
+        *[f"    - [质量] {s['cid']} ({s['appDataDir']}): 语言漂移={s['languageDrift'] or '无'}, 禁用措辞={', '.join(s['forbiddenPhrases']) or '无'}"
+          for s in q["issues"]],
         "\n[建议]",
         *[f"  - {r}" for r in rep["recommendations"]],
     ]

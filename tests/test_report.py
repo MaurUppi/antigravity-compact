@@ -1,5 +1,4 @@
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -13,7 +12,7 @@ BIN_REPORT = REPO / "bin" / "agy-compact-report"
 
 def run_report(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(BIN_REPORT), *args],
+        [sys.executable, "-W", "error::ResourceWarning", str(BIN_REPORT), *args],
         capture_output=True,
         text=True,
         check=False,
@@ -232,7 +231,8 @@ class TestCompactReport(unittest.TestCase):
                     "antigravity:p1": {"stepCount": 1, "attemptedAt": now - 3610, "finishedAt": now - 3600, "status": "ok"},
                     "antigravity:d1": {"stepCount": 1, "attemptedAt": now - 30 * 3600 - 10, "finishedAt": now - 30 * 3600, "status": "ok"},
                     "antigravity:d2": {"stepCount": 1, "attemptedAt": now - 26 * 3600 - 10, "finishedAt": now - 26 * 3600, "status": "ok"},
-                    "antigravity:h1": {"stepCount": 1, "attemptedAt": now - 5010, "finishedAt": now - 5000, "status": "error"},
+                    "antigravity:h1": {"stepCount": 1, "attemptedAt": now - 5010, "finishedAt": now - 5000, "status": "ok"},
+                    "antigravity:e1": {"stepCount": 1, "attemptedAt": now - 4010, "finishedAt": now - 4000, "status": "error"},
                 },
             }
             state_path = root / "state.json"
@@ -433,6 +433,166 @@ class TestCompactReport(unittest.TestCase):
             sv = json.loads(res.stdout)["savings"]
             self.assertEqual(sv["lowSavingCount"], 3)
             self.assertEqual(len(sv["lowSavingSamples"]), 2)
+
+    def test_text_report_formats_na_and_sample_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gemini = root / "gemini"
+            now = int(time.time())
+
+            # Empty sources: no raw "None" in human-readable text
+            res_empty = run_report("--gemini-dir", str(gemini), "--state-file", str(root / "missing.json"), "--log-file", str(root / "missing.log"))
+            self.assertEqual(res_empty.returncode, 0, msg=res_empty.stderr)
+            self.assertNotIn("None", res_empty.stdout)
+            self.assertIn("N/A", res_empty.stdout)
+
+            # Populated samples: low saving + premature + dormant + quality issue
+            tp1 = gemini / "antigravity" / "brain" / "s1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            write_jsonl(tp1, [
+                {"step_index": 1, "type": "USER_INPUT", "created_at": iso_ts(now - 900), "content": "请帮我排查线上故障并输出总结"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": 50000, "cache_read_tokens": 150000},
+                {"step_index": 3, "type": "CHECKPOINT", "created_at": iso_ts(now - 600), "output_tokens": 200,
+                 "content": "<summary>The user sent a pasted message about an outage.</summary>"},
+                {"step_index": 4, "type": "USER_INPUT", "created_at": iso_ts(now - 480), "content": "继续"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "input_tokens": 40000, "cache_read_tokens": 100000},
+            ])
+            tp2 = gemini / "antigravity" / "brain" / "d1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            write_jsonl(tp2, [
+                {"step_index": 1, "type": "CHECKPOINT", "created_at": iso_ts(now - 30 * 3600), "content": "<summary>ok</summary>"},
+            ])
+            state_path = root / "state.json"
+            state_path.write_text(json.dumps({"version": 1, "compacted": {
+                "antigravity:s1": {"stepCount": 2, "attemptedAt": now - 610, "finishedAt": now - 600, "status": "ok"},
+                "antigravity:d1": {"stepCount": 1, "attemptedAt": now - 30 * 3600 - 10, "finishedAt": now - 30 * 3600, "status": "ok"},
+            }}), encoding="utf-8")
+
+            res = run_report("--gemini-dir", str(gemini), "--state-file", str(state_path), "--log-file", str(root / "missing.log"))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            out = res.stdout
+            self.assertIn("[低收益]", out)
+            self.assertIn("s1", out)
+            self.assertIn("200,000 -> 140,000", out)
+            self.assertIn("120.0s", out)
+            self.assertIn("d1", out)
+            self.assertIn("zh->en", out)
+            self.assertIn("pasted message", out)
+
+    def test_app_data_dir_filters_modern_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gemini = root / "gemini"
+            now = int(time.time())
+            for app_dir, cid in (("antigravity", "c1"), ("antigravity-cli", "c2")):
+                tp = gemini / app_dir / "brain" / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+                write_jsonl(tp, [
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 100000, "cache_read_tokens": 100000},
+                    {"step_index": 2, "type": "CHECKPOINT", "created_at": iso_ts(now - 500), "content": "<summary>ok</summary>"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 20000, "cache_read_tokens": 20000},
+                ])
+            state_path = root / "state.json"
+            state_path.write_text(json.dumps({"version": 1, "compacted": {
+                "antigravity:c1": {"stepCount": 1, "attemptedAt": now - 510, "finishedAt": now - 500, "status": "ok"},
+                "antigravity-cli:c2": {"stepCount": 1, "attemptedAt": now - 510, "finishedAt": now - 500, "status": "ok"},
+            }}), encoding="utf-8")
+
+            res = run_report("--json", "--app-data-dir", "antigravity", "--gemini-dir", str(gemini), "--state-file", str(state_path), "--log-file", str(root / "no.log"))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["health"]["state"]["total"], 1)
+            self.assertEqual(data["savings"]["measuredCount"], 1)
+            self.assertEqual(data["timing"]["total"], 1)
+            self.assertEqual(data["quality"]["checkedCount"], 1)
+
+    def test_failed_entry_and_stale_step_hint_skip_old_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gemini = root / "gemini"
+            now = int(time.time())
+            for cid in ("err-old", "stale-ok"):
+                tp = gemini / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+                write_jsonl(tp, [
+                    {"step_index": 4, "type": "PLANNER_RESPONSE", "input_tokens": 100000, "cache_read_tokens": 100000},
+                    {"step_index": 5, "type": "CHECKPOINT", "created_at": iso_ts(now - 500), "content": "<summary>old</summary>"},
+                    {"step_index": 6, "type": "PLANNER_RESPONSE", "input_tokens": 20000, "cache_read_tokens": 20000},
+                ])
+            state_path = root / "state.json"
+            state_path.write_text(json.dumps({"version": 1, "compacted": {
+                "antigravity:err-old": {"stepCount": 4, "attemptedAt": now - 510, "finishedAt": now - 500, "status": "error"},
+                "antigravity:stale-ok": {"stepCount": 20, "attemptedAt": now - 510, "finishedAt": now - 500, "status": "ok"},
+            }}), encoding="utf-8")
+
+            res = run_report(
+                "--json",
+                "--gemini-dir", str(gemini),
+                "--state-file", str(state_path),
+                "--log-file", str(root / "no.log"),
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["health"]["state"]["statusCounts"]["error"], 1)
+            self.assertEqual(data["health"]["state"]["statusCounts"]["ok"], 1)
+            self.assertEqual(data["savings"]["measuredCount"], 0)
+            self.assertEqual(data["timing"]["total"], 0)
+            self.assertEqual(data["quality"]["checkedCount"], 0)
+
+    def test_quality_ignores_post_checkpoint_input_and_empty_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gemini = root / "gemini"
+            now = int(time.time())
+            tp1 = gemini / "antigravity" / "brain" / "q-post" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            write_jsonl(tp1, [
+                {"step_index": 1, "type": "USER_INPUT", "content": "Fix parser bug."},
+                {"step_index": 2, "type": "CHECKPOINT", "created_at": iso_ts(now - 500), "content": "<summary>Fixed parser bug.</summary>"},
+                {"step_index": 3, "type": "USER_INPUT", "content": "接下来请用中文帮我详细补充大量文档说明和测试用例。"},
+            ])
+            tp2 = gemini / "antigravity" / "brain" / "q-empty" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            write_jsonl(tp2, [
+                {"step_index": 1, "type": "USER_INPUT", "content": "请帮我检查部署脚本和环境变量"},
+                {"step_index": 2, "type": "CHECKPOINT", "created_at": iso_ts(now - 400), "content": "<summary>   </summary>"},
+            ])
+            state_path = root / "state.json"
+            state_path.write_text(json.dumps({"version": 1, "compacted": {
+                "antigravity:q-post": {"stepCount": 1, "attemptedAt": now - 510, "finishedAt": now - 500, "status": "ok"},
+                "antigravity:q-empty": {"stepCount": 1, "attemptedAt": now - 410, "finishedAt": now - 400, "status": "ok"},
+            }}), encoding="utf-8")
+
+            res = run_report("--json", "--gemini-dir", str(gemini), "--state-file", str(state_path), "--log-file", str(root / "no.log"))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            q = json.loads(res.stdout)["quality"]
+            self.assertEqual(q["checkedCount"], 2)
+            self.assertEqual(q["languageDriftCount"], 0)
+
+    def test_malformed_types_and_null_byte_keys_degrade_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gemini = root / "gemini"
+            now = int(time.time())
+            tp = gemini / "antigravity" / "brain" / "m1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            tp.parent.mkdir(parents=True, exist_ok=True)
+            tp.write_text(
+                '{"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 1e309, "cache_read_tokens": true}\n'
+                '{"step_index": 2, "type": "CHECKPOINT", "created_at": 1700000000, "output_tokens": 1e309, "content": "<summary>ok</summary>"}\n'
+                '{"step_index": 3, "type": "USER_INPUT", "created_at": 1700000100, "content": "hi"}\n',
+                encoding="utf-8",
+            )
+            state_path = root / "state.json"
+            state_path.write_text(
+                '{"version": 1, "compacted": {'
+                f'"antigravity:m1": {{"stepCount": 1, "attemptedAt": {now - 10}, "finishedAt": 1e309, "status": "ok", "retryCount": true}},'
+                '"antigravity:nan1": {"stepCount": 1, "attemptedAt": "nan", "finishedAt": "nan", "status": "ok", "retryCount": 1e309},'
+                f'"bad\\u0000cid": {{"stepCount": 1, "attemptedAt": {now - 10}, "status": "ok"}},'
+                f'"antigravity:bad\\u0000cid": {{"stepCount": 1, "attemptedAt": {now - 10}, "status": "ok"}}'
+                '}}',
+                encoding="utf-8",
+            )
+            res = run_report("--json", "--days", "0", "--gemini-dir", str(gemini), "--state-file", str(state_path), "--log-file", str(root / "no.log"))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["health"]["state"]["totalRetries"], 0)
+            self.assertIsNone(data["health"]["state"]["avgDurationSec"])
+            self.assertEqual(data["quality"]["checkedCount"], 1)
+            self.assertEqual(data["quality"]["avgOutputTokens"], 0.0)
 
 
 if __name__ == "__main__":
