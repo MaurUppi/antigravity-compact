@@ -91,8 +91,15 @@ All knobs are plain environment variables (override in your `systemd` service, `
 | `AGY_COMPACT_MIN_TOKENS` | `150000` | Standalone: token threshold for idle compaction |
 | `AGY_COMPACT_MIN_IDLE_SEC` | `900` | Standalone: minimum idle seconds before idle compaction |
 | `AGY_COMPACT_MAX_IDLE_SEC` | `3600` | Standalone: ignore conversations idle longer than this (`0` disables) |
-| `AGY_COMPACT_IMMEDIATE_TOKENS` | `400000` | Standalone: end-of-turn immediate compaction threshold (`0` disables) |
-| `AGY_APP_DATA_DIR` | `antigravity-cli` | Standalone store dir under `~/.gemini/` (`antigravity-cli`, `antigravity`, `antigravity-ide`) |
+| `AGY_COMPACT_IMMEDIATE_TOKENS` | `400000` | Standalone: high-context compaction threshold (`0` disables) |
+| `AGY_COMPACT_IMMEDIATE_DELAY_SEC` | `3` (`240` via installer) | Standalone: delay/idle wait in seconds before high-context compaction (allows KV-cache expiry) |
+| `AGY_COMPACT_HARD_TOKENS` | `0` (`650000` via installer) | Standalone: hard ceiling for immediate 3-second compaction (`0` disables) |
+| `AGY_COMPACT_MAX_CHECKPOINTS` | `3` | Standalone: stop automatic compaction after this many checkpoints (`0` disables) |
+| `AGY_COMPACT_MAX_RETRIES` | `2` | Standalone: max retries per step count after `error` or `warn_no_checkpoint` |
+| `AGY_COMPACT_RETRY_COOLDOWN_SEC` | `600` | Standalone: cooldown seconds before retrying a failed compaction |
+| `AGY_COMPACT_INSTRUCTIONS` | *(unset)* | Standalone: optional instructions appended to `/compact` |
+| `AGY_COMPACT_INSTRUCTIONS_FILE` | `~/.gemini/config/agy-compact-instructions.txt` | Standalone: optional file with `/compact` instructions (takes precedence over `AGY_COMPACT_INSTRUCTIONS`) |
+| `AGY_APP_DATA_DIR` | `antigravity-cli` (`antigravity,antigravity-cli` via installer) | Standalone store dir(s) under `~/.gemini/`, comma-separated (`antigravity`, `antigravity-cli`, `antigravity-ide`) |
 | `IDLE_COMPACT_MIN_TOKENS` | `150000` | T3: token threshold for idle compaction |
 | `IDLE_COMPACT_MIN_IDLE_SEC` | `900` | T3: minimum idle seconds before idle compaction |
 | `IDLE_COMPACT_IMMEDIATE_TOKENS` | `400000` | T3: end-of-turn immediate compaction threshold (`0` disables) |

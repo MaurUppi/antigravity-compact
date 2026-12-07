@@ -44,16 +44,80 @@ AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(HOME / ".local
 
 DEFAULT_MIN_TOKENS = int(os.environ.get("AGY_COMPACT_MIN_TOKENS", "150000"))
 DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("AGY_COMPACT_IMMEDIATE_TOKENS", "400000"))
+DEFAULT_IMMEDIATE_DELAY_SEC = int(os.environ.get("AGY_COMPACT_IMMEDIATE_DELAY_SEC", "3"))
+DEFAULT_HARD_TOKENS = int(os.environ.get("AGY_COMPACT_HARD_TOKENS", "0"))
 DEFAULT_MIN_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MIN_IDLE_SEC", "900"))
 DEFAULT_MAX_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MAX_IDLE_SEC", "3600"))
+DEFAULT_MAX_CHECKPOINTS = int(os.environ.get("AGY_COMPACT_MAX_CHECKPOINTS", "3"))
+DEFAULT_MAX_RETRIES = int(os.environ.get("AGY_COMPACT_MAX_RETRIES", "2"))
+DEFAULT_RETRY_COOLDOWN_SEC = int(os.environ.get("AGY_COMPACT_RETRY_COOLDOWN_SEC", "600"))
+DEFAULT_INSTRUCTIONS = os.environ.get("AGY_COMPACT_INSTRUCTIONS")
+DEFAULT_INSTRUCTIONS_FILE = os.environ.get("AGY_COMPACT_INSTRUCTIONS_FILE")
 COMPACT_TIMEOUT_SEC = int(os.environ.get("AGY_COMPACT_TIMEOUT_SEC", "240"))
 
 ARCHIVED_PBTXT_RE = re.compile(r"\barchived\s*:\s*true\b", re.IGNORECASE)
+COMPACT_CMD_RE = re.compile(r"^/compact(?:\s|$)", re.IGNORECASE)
 
 
 def log(msg: str) -> None:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"[{ts}] {msg}", flush=True)
+
+
+def parse_app_data_dirs(raw: str) -> list[str]:
+    seen: set[str] = set()
+    dirs: list[str] = []
+    for part in (raw or "").split(","):
+        item = part.strip()
+        if item and item not in seen:
+            seen.add(item)
+            dirs.append(item)
+    return dirs
+
+
+def is_compact_command(text: str) -> bool:
+    return bool(COMPACT_CMD_RE.match((text or "").strip().lower()))
+
+
+def resolve_compact_instructions(
+    gemini_dir: Path,
+    cli_instructions: str | None,
+    cli_instructions_file: str | None,
+) -> str | None:
+    if cli_instructions_file is not None:
+        raw_path = cli_instructions_file.strip()
+        if not raw_path:
+            return None
+        path = Path(raw_path).expanduser()
+        if not path.is_file():
+            return None
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+            return text or None
+        except OSError:
+            return None
+
+    if cli_instructions is not None:
+        text = cli_instructions.strip()
+        return text or None
+
+    default_path = gemini_dir / "config" / "agy-compact-instructions.txt"
+    if default_path.is_file():
+        try:
+            text = default_path.read_text(encoding="utf-8").strip()
+            return text or None
+        except OSError:
+            return None
+    return None
+
+
+def build_compact_prompt(instructions: str | None) -> str:
+    text = (instructions or "").strip()
+    if not text:
+        return "/compact"
+    if COMPACT_CMD_RE.match(text):
+        return text
+    return f"/compact {text}"
 
 
 def parse_timestamp(value: str | None) -> float | None:
@@ -72,6 +136,29 @@ def parse_timestamp(value: str | None) -> float | None:
         return dt.timestamp()
     except ValueError:
         return None
+
+
+def should_skip_from_state(
+    prev: dict | None,
+    step_count: int,
+    now_ts: float,
+    max_retries: int,
+    retry_cooldown_sec: int,
+) -> tuple[bool, str]:
+    if not prev or prev.get("stepCount") != step_count:
+        return False, ""
+    status = prev.get("status")
+    if status in ("ok", "started"):
+        return True, f"already {status} at step {step_count}"
+    if status in ("error", "warn_no_checkpoint"):
+        retry_count = int(prev.get("retryCount", 0))
+        if retry_count >= max_retries:
+            return True, "retry limit reached"
+        last_ts = float(prev.get("finishedAt") or prev.get("attemptedAt") or 0)
+        if now_ts - last_ts < retry_cooldown_sec:
+            return True, "retry cooldown"
+        return False, ""
+    return True, f"already {status or 'attempted'} at step {step_count}"
 
 
 def load_state() -> dict:
@@ -117,6 +204,7 @@ def inspect_transcript(transcript_path: Path) -> dict:
         "usedTokens": 0,
         "alreadyCompacted": False,
         "lastStepIndex": -1,
+        "checkpointCount": 0,
     }
     if not transcript_path.is_file():
         return info
@@ -126,9 +214,23 @@ def inspect_transcript(transcript_path: Path) -> dict:
         # Read up to the last 256 KB; plenty to capture the final planner/checkpoint steps
         read_len = min(size, 262144)
         with transcript_path.open("rb") as f:
+            cp_count = 0
+            for raw_line in f:
+                if b"CHECKPOINT" in raw_line and (
+                    b'"type": "CHECKPOINT"' in raw_line or b'"type":"CHECKPOINT"' in raw_line
+                ):
+                    try:
+                        if json.loads(raw_line).get("type") == "CHECKPOINT":
+                            cp_count += 1
+                    except Exception:
+                        cp_count += 1
+            info["checkpointCount"] = cp_count
+
             if size > read_len:
                 f.seek(size - read_len)
                 f.readline()  # discard partial first line
+            else:
+                f.seek(0)
             lines = f.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
         return info
@@ -169,7 +271,7 @@ def inspect_transcript(transcript_path: Path) -> dict:
 
     if last_meaningful_type == "CHECKPOINT":
         info["alreadyCompacted"] = True
-    elif last_user_text == "/compact" or last_user_text.startswith("/compact "):
+    elif is_compact_command(last_user_text):
         info["alreadyCompacted"] = True
 
     return info
@@ -201,8 +303,15 @@ def fetch_candidates(
     now_ts: float,
     only_conv: str | None,
     verbose: bool,
+    hard_tokens: int = 0,
+    immediate_delay_sec: int = 3,
+    max_checkpoints: int = 0,
+    active_write_guard_sec: int = 15,
+    expected_step: int | None = None,
 ) -> list[dict]:
-    query = """
+    cols = {row[1] for row in con.execute("PRAGMA table_info(conversation_summaries)")}
+    battle_col = "battle_id" if "battle_id" in cols else "'' AS battle_id"
+    query = f"""
         SELECT
             conversation_id,
             title,
@@ -213,7 +322,8 @@ def fetch_candidates(
             parent_conversation_id,
             nesting_depth,
             not_fully_idle,
-            killed
+            killed,
+            {battle_col}
         FROM conversation_summaries
         WHERE parent_conversation_id = ''
           AND nesting_depth = 0
@@ -223,10 +333,10 @@ def fetch_candidates(
     """
     candidates = []
     for row in con.execute(query):
-        cid, title, step_count, last_mod, ws_uris, status, parent_id, depth, not_idle, killed = row
+        cid, title, step_count, last_mod, ws_uris, status, parent_id, depth, not_idle, killed, battle_id = row
         if only_conv and cid != only_conv:
             continue
-        if parent_id or depth or killed:
+        if parent_id or depth or killed or battle_id:
             continue
 
         mod_ts = parse_timestamp(last_mod)
@@ -239,21 +349,39 @@ def fetch_candidates(
             continue
 
         transcript_path = app_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if active_write_guard_sec > 0 and not only_conv and transcript_path.is_file():
+            try:
+                if now_ts - transcript_path.stat().st_mtime < active_write_guard_sec:
+                    if verbose:
+                        log(f"skip {cid[:12]} ({title!r}): transcript recently modified")
+                    continue
+            except OSError:
+                pass
+
         tinfo = inspect_transcript(transcript_path)
         used_tokens = tinfo["usedTokens"]
         if used_tokens < min_tokens:
             continue
 
+        is_hard = hard_tokens > 0 and used_tokens >= hard_tokens
         is_immediate = immediate_tokens > 0 and used_tokens >= immediate_tokens
         reason = None
         if status != "CASCADE_RUN_STATUS_IDLE" or not_idle:
             reason = f"status={status} not_fully_idle={not_idle}"
+        elif expected_step is not None and tinfo["lastStepIndex"] > expected_step:
+            reason = f"advanced past expected step ({tinfo['lastStepIndex']} > {expected_step})"
         elif tinfo["alreadyCompacted"]:
             reason = "already compacted"
+        elif not only_conv and max_checkpoints > 0 and tinfo["checkpointCount"] >= max_checkpoints:
+            reason = f"checkpoint limit reached ({tinfo['checkpointCount']} >= {max_checkpoints})"
         elif is_archived(app_root, cid):
             reason = "archived"
-        elif not only_conv and not is_immediate and idle_sec < min_idle_sec:
-            reason = f"idle {idle_sec/60:.1f}m < {min_idle_sec/60:.1f}m"
+        elif not only_conv and not is_hard:
+            if is_immediate:
+                if immediate_delay_sec > 3 and idle_sec < immediate_delay_sec:
+                    reason = f"immediate delay {idle_sec:.0f}s < {immediate_delay_sec}s"
+            elif idle_sec < min_idle_sec:
+                reason = f"idle {idle_sec/60:.1f}m < {min_idle_sec/60:.1f}m"
 
         if reason:
             if verbose:
@@ -279,6 +407,7 @@ def run_acp_compact(
     cwd: str,
     gemini_dir: Path,
     app_data_dir: str,
+    prompt_text: str = "/compact",
 ) -> tuple[bool, str]:
     """Trigger native `/compact` CHECKPOINT through `agy acp --stdio`."""
     cmd = [
@@ -329,7 +458,7 @@ def run_acp_compact(
         send({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": cid, "cwd": cwd, "mcpServers": []}})
         recv_until(2)
 
-        send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": cid, "prompt": [{"type": "text", "text": "/compact"}]}})
+        send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": cid, "prompt": [{"type": "text", "text": prompt_text}]}})
         res = recv_until(3)
         return True, json.dumps(res.get("result") or {})[:200]
     except Exception as exc:
@@ -352,22 +481,30 @@ def run_acp_compact(
 
 def schedule_delayed_compact(
     cid: str,
-    immediate_tokens: int,
+    min_tokens: int,
     gemini_dir: Path,
     app_data_dir: str,
+    delay_sec: int = 3,
+    expected_step: int | None = None,
+    instructions_file: str | None = None,
 ) -> None:
+    delay = max(1, int(delay_sec))
     script = str(Path(__file__).resolve())
     args = [
         script,
         "--conversation",
         cid,
         "--min-tokens",
-        str(immediate_tokens),
+        str(min_tokens),
         "--gemini-dir",
         str(gemini_dir),
         "--app-data-dir",
         app_data_dir,
     ]
+    if expected_step is not None:
+        args.extend(["--expected-step", str(expected_step)])
+    if instructions_file is not None:
+        args.extend(["--instructions-file", instructions_file])
     if shutil.which("systemd-run"):
         safe_id = "".join(c for c in cid if c.isalnum())[:12] or "conv"
         unit = f"agy-compact-{safe_id}-{int(time.time())}"
@@ -378,7 +515,7 @@ def schedule_delayed_compact(
                 "--quiet",
                 "--no-block",
                 "--collect",
-                "--on-active=3s",
+                f"--on-active={delay}s",
                 "--timer-property=AccuracySec=1s",
                 "--property=CollectMode=inactive-or-failed",
                 f"--unit={unit}",
@@ -396,7 +533,7 @@ def schedule_delayed_compact(
         [
             sys.executable,
             "-c",
-            "import subprocess, sys, time; time.sleep(3); subprocess.run(sys.argv[1:], check=False)",
+            f"import subprocess, sys, time; time.sleep({delay}); subprocess.run(sys.argv[1:], check=False)",
             *args,
         ],
         stdin=subprocess.DEVNULL,
@@ -407,7 +544,14 @@ def schedule_delayed_compact(
     )
 
 
-def handle_stop_hook(immediate_tokens: int, gemini_dir: Path, app_data_dir: str) -> int:
+def handle_stop_hook(
+    immediate_tokens: int,
+    gemini_dir: Path,
+    app_data_dir: str,
+    hard_tokens: int = 0,
+    immediate_delay_sec: int = 3,
+    instructions_file: str | None = None,
+) -> int:
     """Fast Antigravity Stop hook for standalone installations."""
     try:
         raw = sys.stdin.read()
@@ -417,21 +561,22 @@ def handle_stop_hook(immediate_tokens: int, gemini_dir: Path, app_data_dir: str)
         return 0
 
     cid = payload.get("conversationId")
-    last_input = (payload.get("lastUserInput") or "").strip().lower()
+    last_input = payload.get("lastUserInput") or ""
     if (
         not cid
-        or immediate_tokens <= 0
-        or last_input == "/compact"
-        or last_input.startswith("/compact ")
+        or (immediate_tokens <= 0 and hard_tokens <= 0)
+        or is_compact_command(last_input)
     ):
         print("{}")
         return 0
 
+    parsed_dirs = parse_app_data_dirs(app_data_dir)
+    resolved_app_dir = parsed_dirs[0] if parsed_dirs else "antigravity-cli"
     tp_raw = payload.get("transcriptPath")
     transcript_path = (
         Path(tp_raw)
         if isinstance(tp_raw, str) and tp_raw
-        else gemini_dir / app_data_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        else gemini_dir / resolved_app_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
     )
 
     # Derive gemini_dir/app_data_dir from transcriptPath when available
@@ -443,14 +588,34 @@ def handle_stop_hook(immediate_tokens: int, gemini_dir: Path, app_data_dir: str)
             if idx >= 2:
                 app_root = Path(*parts[:idx])
                 gemini_dir = app_root.parent
-                app_data_dir = app_root.name
+                resolved_app_dir = app_root.name
     except Exception:
         pass
 
     tinfo = inspect_transcript(transcript_path)
-    if tinfo["usedTokens"] >= immediate_tokens and not tinfo["alreadyCompacted"]:
+    if not tinfo["alreadyCompacted"]:
+        used_tokens = tinfo["usedTokens"]
         try:
-            schedule_delayed_compact(cid, immediate_tokens, gemini_dir, app_data_dir)
+            if hard_tokens > 0 and used_tokens >= hard_tokens:
+                schedule_delayed_compact(
+                    cid,
+                    min_tokens=hard_tokens,
+                    gemini_dir=gemini_dir,
+                    app_data_dir=resolved_app_dir,
+                    delay_sec=3,
+                    expected_step=tinfo["lastStepIndex"],
+                    instructions_file=instructions_file,
+                )
+            elif immediate_tokens > 0 and used_tokens >= immediate_tokens:
+                schedule_delayed_compact(
+                    cid,
+                    min_tokens=immediate_tokens,
+                    gemini_dir=gemini_dir,
+                    app_data_dir=resolved_app_dir,
+                    delay_sec=max(3, immediate_delay_sec),
+                    expected_step=tinfo["lastStepIndex"],
+                    instructions_file=instructions_file,
+                )
         except Exception:
             pass
 
@@ -468,19 +633,46 @@ def main() -> int:
     parser.add_argument("--app-data-dir", default=DEFAULT_APP_DATA_DIR)
     parser.add_argument("--min-tokens", type=int, default=DEFAULT_MIN_TOKENS)
     parser.add_argument("--immediate-tokens", type=int, default=DEFAULT_IMMEDIATE_TOKENS)
+    parser.add_argument("--immediate-delay", type=int, default=DEFAULT_IMMEDIATE_DELAY_SEC)
+    parser.add_argument("--hard-tokens", type=int, default=DEFAULT_HARD_TOKENS)
+    parser.add_argument("--expected-step", type=int, default=None)
     parser.add_argument("--min-idle", type=int, default=DEFAULT_MIN_IDLE_SEC)
     parser.add_argument("--max-idle", type=int, default=DEFAULT_MAX_IDLE_SEC)
+    parser.add_argument("--max-checkpoints", type=int, default=DEFAULT_MAX_CHECKPOINTS)
+    parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
+    parser.add_argument("--retry-cooldown", type=int, default=DEFAULT_RETRY_COOLDOWN_SEC)
+    parser.add_argument("--instructions", default=DEFAULT_INSTRUCTIONS)
+    parser.add_argument("--instructions-file", default=DEFAULT_INSTRUCTIONS_FILE)
     args = parser.parse_args()
 
     gemini_dir = args.gemini_dir.expanduser()
     if args.stop_hook:
-        return handle_stop_hook(args.immediate_tokens, gemini_dir, args.app_data_dir)
+        return handle_stop_hook(
+            args.immediate_tokens,
+            gemini_dir,
+            args.app_data_dir,
+            hard_tokens=args.hard_tokens,
+            immediate_delay_sec=args.immediate_delay,
+            instructions_file=args.instructions_file,
+        )
 
-    app_root = gemini_dir / args.app_data_dir
-    summary_db = app_root / "conversation_summaries.db"
-    if not summary_db.exists():
+    app_dirs = parse_app_data_dirs(args.app_data_dir)
+    if not app_dirs:
         if args.verbose:
-            log(f"summary db not found: {summary_db}")
+            log("no app_data_dir configured")
+        return 0
+
+    existing_app_dirs: list[tuple[str, Path, Path]] = []
+    for app_dir in app_dirs:
+        app_root = gemini_dir / app_dir
+        summary_db = app_root / "conversation_summaries.db"
+        if not summary_db.exists():
+            if args.verbose:
+                log(f"summary db not found: {summary_db}")
+            continue
+        existing_app_dirs.append((app_dir, app_root, summary_db))
+
+    if not existing_app_dirs:
         return 0
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -497,59 +689,98 @@ def main() -> int:
         state = load_state()
         compacted_map = state.setdefault("compacted", {})
 
-        con = sqlite3.connect(f"file:{summary_db}?mode=ro", uri=True, timeout=5.0)
-        try:
-            candidates = fetch_candidates(
-                con,
-                app_root=app_root,
-                min_tokens=args.min_tokens,
-                immediate_tokens=args.immediate_tokens,
-                min_idle_sec=args.min_idle,
-                max_idle_sec=args.max_idle,
-                now_ts=now_ts,
-                only_conv=args.conversation,
-                verbose=args.verbose,
-            )
-        finally:
-            con.close()
+        all_candidates: list[tuple[str, dict]] = []
+        for app_dir, app_root, summary_db in existing_app_dirs:
+            con = sqlite3.connect(f"file:{summary_db}?mode=ro", uri=True, timeout=5.0)
+            try:
+                candidates = fetch_candidates(
+                    con,
+                    app_root=app_root,
+                    min_tokens=args.min_tokens,
+                    immediate_tokens=args.immediate_tokens,
+                    min_idle_sec=args.min_idle,
+                    max_idle_sec=args.max_idle,
+                    now_ts=now_ts,
+                    only_conv=args.conversation,
+                    verbose=args.verbose,
+                    hard_tokens=args.hard_tokens,
+                    immediate_delay_sec=args.immediate_delay,
+                    max_checkpoints=args.max_checkpoints,
+                    expected_step=args.expected_step,
+                )
+            finally:
+                con.close()
+            for cand in candidates:
+                all_candidates.append((app_dir, cand))
 
-        if not candidates:
+        if not all_candidates:
             if args.verbose:
                 log("no eligible Antigravity conversations to compact")
             return 0
 
-        for cand in candidates:
+        instructions = resolve_compact_instructions(
+            gemini_dir,
+            args.instructions,
+            args.instructions_file,
+        )
+        prompt_text = build_compact_prompt(instructions)
+
+        for app_dir, cand in all_candidates:
             cid = cand["conversationId"]
-            prev = compacted_map.get(cid)
-            if prev and prev.get("stepCount") == cand["stepCount"]:
+            state_key = f"{app_dir}:{cid}"
+            prev = compacted_map.get(state_key) or compacted_map.get(cid)
+            skip, skip_reason = should_skip_from_state(
+                prev,
+                cand["stepCount"],
+                now_ts,
+                args.max_retries,
+                args.retry_cooldown,
+            )
+            if skip:
                 if args.verbose:
-                    log(f"skip {cid[:12]} ({cand['title']!r}): already attempted at step {cand['stepCount']}")
+                    log(f"skip {app_dir}:{cid[:12]} ({cand['title']!r}): {skip_reason}")
                 continue
 
             if args.dry_run:
                 log(
-                    f"[dry-run] would compact {cid} ({cand['title']!r}): "
+                    f"[dry-run] would compact {app_dir}:{cid} ({cand['title']!r}): "
                     f"{cand['usedTokens']:,} tok, idle {cand['idleSec']/60:.1f}m, steps={cand['stepCount']}"
                 )
                 continue
 
-            compacted_map[cid] = {
+            if (
+                prev
+                and prev.get("stepCount") == cand["stepCount"]
+                and prev.get("status") in ("error", "warn_no_checkpoint")
+            ):
+                retry_count = int(prev.get("retryCount", 0)) + 1
+            else:
+                retry_count = 0
+
+            compacted_map[state_key] = {
                 "stepCount": cand["stepCount"],
                 "attemptedAt": int(time.time()),
                 "tokensBefore": cand["usedTokens"],
                 "status": "started",
+                "retryCount": retry_count,
             }
             save_state(state)
 
             log(
-                f"compacting {cid} ({cand['title']!r}): "
+                f"compacting {app_dir}:{cid} ({cand['title']!r}): "
                 f"{cand['usedTokens']:,} tok, idle {cand['idleSec']/60:.1f}m"
             )
-            ok, detail = run_acp_compact(cid, cand["cwd"], gemini_dir, args.app_data_dir)
+            ok, detail = run_acp_compact(
+                cid,
+                cand["cwd"],
+                gemini_dir,
+                app_dir,
+                prompt_text=prompt_text,
+            )
             post_info = inspect_transcript(cand["transcriptPath"])
             verified = ok and post_info["alreadyCompacted"]
 
-            compacted_map[cid].update(
+            compacted_map[state_key].update(
                 {
                     "status": "ok" if verified else ("warn_no_checkpoint" if ok else "error"),
                     "detail": detail,
@@ -559,9 +790,9 @@ def main() -> int:
             save_state(state)
 
             if verified:
-                log(f"compacted {cid} ({cand['title']!r}): checkpoint created")
+                log(f"compacted {app_dir}:{cid} ({cand['title']!r}): checkpoint created")
             else:
-                log(f"compaction issue on {cid} ({cand['title']!r}): ok={ok} detail={detail}")
+                log(f"compaction issue on {app_dir}:{cid} ({cand['title']!r}): ok={ok} detail={detail}")
 
         return 0
     finally:

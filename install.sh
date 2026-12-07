@@ -102,6 +102,14 @@ PY
   fi
 
   echo ""
+  echo "Compact instructions (${GEMINI_CONFIG}/agy-compact-instructions.txt):"
+  if [ -f "${GEMINI_CONFIG}/agy-compact-instructions.txt" ]; then
+    echo "  [ok] agy-compact-instructions.txt present"
+  else
+    echo "  [--] agy-compact-instructions.txt not found"
+  fi
+
+  echo ""
   echo "Optional shell compression (caveman-engine):"
   if [ -x "${HOME}/.caveman/bin/caveman-engine" ] || command -v caveman-engine >/dev/null 2>&1; then
     echo "  [ok] caveman-engine detected"
@@ -228,6 +236,10 @@ if [ "$WITH_T3" -eq 1 ]; then
   run install -m 0755 "${REPO_DIR}/bin/t3-antigravity-sync-instances" "${BIN_DIR}/t3-antigravity-sync-instances"
 else
   run install -m 0755 "${REPO_DIR}/bin/agy-idle-compact" "${BIN_DIR}/agy-idle-compact"
+  run mkdir -p "$GEMINI_CONFIG"
+  if [ ! -f "${GEMINI_CONFIG}/agy-compact-instructions.txt" ]; then
+    run cp "${REPO_DIR}/examples/agy-compact-instructions.txt" "${GEMINI_CONFIG}/agy-compact-instructions.txt"
+  fi
 fi
 
 if [ "$NO_HOOKS" -eq 0 ]; then
@@ -288,7 +300,7 @@ else:
         "Stop": [
             {
                 "type": "command",
-                "command": f"{bin_dir}/agy-idle-compact --stop-hook",
+                "command": f"{bin_dir}/agy-idle-compact --stop-hook --immediate-delay 240 --hard-tokens 650000",
                 "timeout": 5,
             }
         ]
@@ -333,10 +345,10 @@ if [ "$NO_SCHEDULER" -eq 0 ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[dry-run] render and load launchd agent ${LAUNCHD_PLIST} (with_t3=${WITH_T3})"
     else
-      python3 - "${REPO_DIR}/launchd/com.antigravitykit.idle-compact.plist.tmpl" "$LAUNCHD_PLIST" "$LAUNCHD_LABEL" "$BIN_DIR" "$HOME" "$WITH_T3" <<'PY'
+      python3 - "${REPO_DIR}/launchd/com.antigravitykit.idle-compact.plist.tmpl" "$LAUNCHD_PLIST" "$LAUNCHD_LABEL" "$BIN_DIR" "$HOME" "$WITH_T3" "$GEMINI_CONFIG" <<'PY'
 import pathlib, sys
 
-tmpl_path, out_path, label, bin_dir, home, with_t3 = sys.argv[1:]
+tmpl_path, out_path, label, bin_dir, home, with_t3, gemini_config = sys.argv[1:]
 tmpl = pathlib.Path(tmpl_path).read_text(encoding="utf-8")
 if with_t3 == "1":
     exec_path = f"{bin_dir}/t3-antigravity-idle-compact"
@@ -348,10 +360,15 @@ if with_t3 == "1":
 else:
     exec_path = f"{bin_dir}/agy-idle-compact"
     envs = [
+        ("AGY_APP_DATA_DIR", "antigravity,antigravity-cli"),
         ("AGY_COMPACT_MIN_TOKENS", "150000"),
         ("AGY_COMPACT_IMMEDIATE_TOKENS", "400000"),
+        ("AGY_COMPACT_IMMEDIATE_DELAY_SEC", "240"),
+        ("AGY_COMPACT_HARD_TOKENS", "650000"),
         ("AGY_COMPACT_MIN_IDLE_SEC", "900"),
         ("AGY_COMPACT_MAX_IDLE_SEC", "3600"),
+        ("AGY_COMPACT_MAX_CHECKPOINTS", "3"),
+        ("AGY_COMPACT_INSTRUCTIONS_FILE", f"{gemini_config}/agy-compact-instructions.txt"),
     ]
 
 env_xml = "\n".join(
