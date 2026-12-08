@@ -85,6 +85,8 @@ DEFAULT_RETRY_COOLDOWN_SEC = _env_int("AGY_COMPACT_RETRY_COOLDOWN_SEC", 600)
 DEFAULT_INSTRUCTIONS = os.environ.get("AGY_COMPACT_INSTRUCTIONS")
 DEFAULT_INSTRUCTIONS_FILE = os.environ.get("AGY_COMPACT_INSTRUCTIONS_FILE")
 COMPACT_TIMEOUT_SEC = _env_int("AGY_COMPACT_TIMEOUT_SEC", 240)
+ACP_INIT_TIMEOUT_SEC = 15
+ACP_LOAD_TIMEOUT_SEC = 45
 
 ARCHIVED_PBTXT_RE = re.compile(r"\barchived\s*:\s*true\b", re.IGNORECASE)
 COMPACT_CMD_RE = re.compile(r"^/compact(?:\s|$)", re.IGNORECASE)
@@ -571,19 +573,23 @@ def run_acp_compact(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         bufsize=0, start_new_session=True,
     )
-    deadline = time.monotonic() + COMPACT_TIMEOUT_SEC
+    overall_deadline = time.monotonic() + COMPACT_TIMEOUT_SEC
     buf = bytearray()
     err_buf = bytearray()
     succeeded = False
 
-    def send(msg: dict) -> None:
+    def send(msg: dict, stage_timeout: int) -> None:
         assert proc.stdin is not None
-        _write_all_with_deadline(proc.stdin, (json.dumps(msg) + "\n").encode("utf-8"), deadline, COMPACT_TIMEOUT_SEC)
+        timeout_sec = min(stage_timeout, COMPACT_TIMEOUT_SEC)
+        stage_deadline = min(overall_deadline, time.monotonic() + timeout_sec)
+        _write_all_with_deadline(proc.stdin, (json.dumps(msg) + "\n").encode("utf-8"), stage_deadline, timeout_sec)
 
-    def recv_until(req_id: int) -> dict:
+    def recv_until(req_id: int, stage_timeout: int) -> dict:
         assert proc.stdout is not None
+        timeout_sec = min(stage_timeout, COMPACT_TIMEOUT_SEC)
+        stage_deadline = min(overall_deadline, time.monotonic() + timeout_sec)
         while True:
-            line = _read_line_with_deadline(proc.stdout, proc.stderr, buf, err_buf, deadline, COMPACT_TIMEOUT_SEC, req_id)
+            line = _read_line_with_deadline(proc.stdout, proc.stderr, buf, err_buf, stage_deadline, timeout_sec, req_id)
             if not line:
                 err = err_buf.decode("utf-8", "replace")[:300]
                 if not err and proc.stderr is not None:
@@ -606,12 +612,12 @@ def run_acp_compact(
                 return obj
 
     try:
-        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})
-        recv_until(1)
-        send({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": cid, "cwd": cwd, "mcpServers": []}})
-        recv_until(2)
-        send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": cid, "prompt": [{"type": "text", "text": prompt_text}]}})
-        res = recv_until(3)
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}, ACP_INIT_TIMEOUT_SEC)
+        recv_until(1, ACP_INIT_TIMEOUT_SEC)
+        send({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": cid, "cwd": cwd, "mcpServers": []}}, ACP_LOAD_TIMEOUT_SEC)
+        recv_until(2, ACP_LOAD_TIMEOUT_SEC)
+        send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": cid, "prompt": [{"type": "text", "text": prompt_text}]}}, COMPACT_TIMEOUT_SEC)
+        res = recv_until(3, COMPACT_TIMEOUT_SEC)
         succeeded = True
         return True, json.dumps(res.get("result") or {})[:200]
     except Exception as exc:

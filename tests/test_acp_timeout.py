@@ -163,6 +163,35 @@ class TestAcpTimeoutAndDryRunLock(unittest.TestCase):
             self.assertEqual(info["checkpointCount"], 0)
             self.assertFalse(info["alreadyCompacted"])
 
+    def test_run_acp_compact_enforces_shorter_load_stage_timeout(self):
+        mod = load_module("agy_stage_timeout", BIN_AGY_COMPACT)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            fake_agy = self._write_fake_agy(
+                base,
+                "\n".join([
+                    "import json, sys, time",
+                    "for line in sys.stdin:",
+                    "    req = json.loads(line)",
+                    "    if req['id'] == 1:",
+                    "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {}}) + '\\n')",
+                    "        sys.stdout.flush()",
+                    "    elif req['id'] == 2:",
+                    "        time.sleep(30)",
+                ]),
+            )
+            t0 = time.monotonic()
+            with mock.patch.object(mod, "AGY_BIN", str(fake_agy)), \
+                 mock.patch.object(mod, "COMPACT_TIMEOUT_SEC", 30), \
+                 mock.patch.object(mod, "ACP_INIT_TIMEOUT_SEC", 1), \
+                 mock.patch.object(mod, "ACP_LOAD_TIMEOUT_SEC", 1):
+                ok, detail = mod.run_acp_compact("c1", str(base), base, "antigravity")
+            elapsed = time.monotonic() - t0
+            self.assertFalse(ok)
+            self.assertIn("timeout", detail.lower())
+            self.assertIn("id=2", detail)
+            self.assertLess(elapsed, 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()
