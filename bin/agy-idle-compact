@@ -29,7 +29,9 @@ import fcntl
 import json
 import os
 import re
+import selectors
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -435,25 +437,90 @@ def fetch_candidates(
     return candidates
 
 
+def _read_line_with_deadline(
+    stdout, buf: bytearray, deadline: float, timeout_sec: int, req_id: int,
+) -> str:
+    try:
+        fd = stdout.fileno()
+    except Exception:
+        fd = None
+    if not isinstance(fd, int):
+        raw = stdout.readline()
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[:nl + 1])
+                del buf[:nl + 1]
+                return line.decode("utf-8", "replace")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"timeout after {timeout_sec}s waiting for id={req_id}")
+            if not sel.select(timeout=remaining):
+                raise TimeoutError(f"timeout after {timeout_sec}s waiting for id={req_id}")
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if buf:
+                    line = bytes(buf)
+                    buf.clear()
+                    return line.decode("utf-8", "replace")
+                return ""
+            buf.extend(chunk)
+
+
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    pid = getattr(proc, "pid", None)
+    try:
+        if isinstance(pid, int):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            if isinstance(pid, int):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
 def run_acp_compact(
     cid: str, cwd: str, gemini_dir: Path, app_data_dir: str, prompt_text: str = "/compact",
 ) -> tuple[bool, str]:
     """Trigger native `/compact` CHECKPOINT through `agy acp --stdio`."""
     cmd = [AGY_BIN, "acp", "--stdio", "--gemini-dir", str(gemini_dir), "--app-data-dir", app_data_dir]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    deadline = time.time() + COMPACT_TIMEOUT_SEC
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=0, start_new_session=True,
+    )
+    deadline = time.monotonic() + COMPACT_TIMEOUT_SEC
+    buf = bytearray()
 
     def send(msg: dict) -> None:
         assert proc.stdin is not None
-        proc.stdin.write(json.dumps(msg) + "\n")
+        payload = json.dumps(msg) + "\n"
+        try:
+            proc.stdin.write(payload.encode("utf-8"))
+        except TypeError:
+            proc.stdin.write(payload)
         proc.stdin.flush()
 
     def recv_until(req_id: int) -> dict:
         assert proc.stdout is not None
-        while time.time() < deadline:
-            line = proc.stdout.readline()
+        while True:
+            line = _read_line_with_deadline(proc.stdout, buf, deadline, COMPACT_TIMEOUT_SEC, req_id)
             if not line:
-                err = (proc.stderr.read() if proc.stderr else "")[:300]
+                err_raw = proc.stderr.read() if proc.stderr else b""
+                err = (err_raw.decode("utf-8", "replace") if isinstance(err_raw, bytes) else str(err_raw))[:300]
                 raise RuntimeError(f"EOF from agy acp: {err}")
             try:
                 obj = json.loads(line)
@@ -463,7 +530,6 @@ def run_acp_compact(
                 if "error" in obj:
                     raise RuntimeError(f"ACP error on id={req_id}: {obj['error']}")
                 return obj
-        raise TimeoutError(f"timeout after {COMPACT_TIMEOUT_SEC}s waiting for id={req_id}")
 
     try:
         send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})
@@ -482,15 +548,7 @@ def run_acp_compact(
                     stream.close()
                 except Exception:
                     pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except Exception:
-                pass
+        _terminate_proc(proc)
 
 
 def schedule_delayed_compact(
@@ -770,6 +828,8 @@ def main() -> int:
 
     if not existing_app_dirs:
         return 0
+    if args.dry_run:
+        return _run_compaction_cycle(args, gemini_dir, existing_app_dirs)
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with open(LOCK_FILE, "a") as lock_fd:
