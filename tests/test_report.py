@@ -594,6 +594,31 @@ class TestCompactReport(unittest.TestCase):
             self.assertEqual(data["quality"]["checkedCount"], 1)
             self.assertEqual(data["quality"]["avgOutputTokens"], 0.0)
 
+    def test_extract_summary_ignores_literal_tag_in_user_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gemini = root / "gemini"
+            now = time.time()
+            ckpt_content = (
+                "# User Requests\n"
+                "1. /compact 压缩对话时按以下规则写 <summary>：\n"
+                "4. 传递：不写“粘贴的/转发的”。\n\n"
+                "<summary>\n## 1. 任务概览\n已完成全部测试。\n</summary>\n"
+            )
+            tp = gemini / "antigravity" / "brain" / "c-lit" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            write_jsonl(tp, [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": iso_ts(now - 600), "content": "请检查测试结果"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 200000},
+                {"step_index": 2, "type": "CHECKPOINT", "created_at": iso_ts(now - 300), "output_tokens": 400, "content": ckpt_content},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 20000, "cache_read_tokens": 0},
+            ])
+            res = run_report("--cid", "c-lit", "--json", "--gemini-dir", str(gemini))
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["quality"]["summary"], "## 1. 任务概览\n已完成全部测试。")
+            self.assertEqual(data["quality"]["forbiddenPhrases"], [])
+            self.assertIsNone(data["quality"]["languageDrift"])
+
 
 if __name__ == "__main__":
     unittest.main()

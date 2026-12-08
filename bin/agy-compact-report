@@ -20,7 +20,6 @@ DEFAULT_LOG_FILE = HOME / "Library/Logs/com.antigravitycompact.idle-compact.log"
 
 LOG_LINE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\]\s*(.*)$")
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
-SUMMARY_TAG_RE = re.compile(r"<summary>(.*?)</summary>", re.DOTALL | re.IGNORECASE)
 COMPACT_CMD_RE = re.compile(r"^/compact(?:\s|$)", re.IGNORECASE)
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 FORBIDDEN_RE = re.compile(
@@ -239,11 +238,20 @@ def _extract_timing(
     return {"label": label, "checkpointTs": ckpt_ts, "resumeSec": resume_sec}
 
 
+def _extract_summary_body(raw: str) -> str:
+    lower = raw.lower()
+    end = lower.rfind("</summary>")
+    if end != -1:
+        start = lower.rfind("<summary>", 0, end)
+        if start != -1:
+            return raw[start + len("<summary>"):end].strip()
+    return raw.strip()
+
+
 def _extract_quality(rows: list[dict], ckpt_idx: int) -> dict:
     ckpt = rows[ckpt_idx]
     raw = ckpt.get("content") if isinstance(ckpt.get("content"), str) else ""
-    m = SUMMARY_TAG_RE.search(raw)
-    summary = (m.group(1) if m else raw).strip()
+    summary = _extract_summary_body(raw)
     user_joined = "\n".join(
         t for r in rows[:ckpt_idx] if r.get("type") == "USER_INPUT"
         for t in (_unwrap_user_input(r.get("content")),) if t and not COMPACT_CMD_RE.match(t)
