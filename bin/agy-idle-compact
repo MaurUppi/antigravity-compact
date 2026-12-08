@@ -35,6 +35,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -189,8 +190,11 @@ def should_skip_from_state(
     if status == "ok":
         return True, f"already ok at step {step_count}"
     if status == "started":
+        retry_count = _safe_int(prev.get("retryCount"), 0)
+        if retry_count >= max_retries:
+            return True, "retry limit reached"
         started_ts = _safe_float(prev.get("attemptedAt"), 0.0)
-        if started_ts > 0 and now_ts - started_ts >= COMPACT_TIMEOUT_SEC + 60:
+        if started_ts <= 0 or now_ts - started_ts >= COMPACT_TIMEOUT_SEC + 60:
             return False, ""
         return True, f"already started at step {step_count}"
     if status in ("error", "warn_no_checkpoint"):
@@ -223,14 +227,24 @@ def save_state(state: dict) -> dict:
     if len(compacted) > 200:
         items = sorted(
             compacted.items(),
-            key=lambda kv: kv[1].get("attemptedAt", 0) if isinstance(kv[1], dict) else 0,
+            key=lambda kv: _safe_float(kv[1].get("attemptedAt"), 0.0) if isinstance(kv[1], dict) else 0.0,
             reverse=True,
         )[:200]
         compacted = dict(items)
     out = {**state, "compacted": compacted}
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    fd, tmp_name = tempfile.mkstemp(dir=str(STATE_DIR), prefix=".state.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(out, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, STATE_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return out
 
 
@@ -295,9 +309,11 @@ def inspect_transcript(transcript_path: Path) -> dict:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(row, dict):
+            continue
 
         step_idx = row.get("step_index")
-        if isinstance(step_idx, int) and step_idx > info["lastStepIndex"]:
+        if type(step_idx) is int and step_idx > info["lastStepIndex"]:
             info["lastStepIndex"] = step_idx
 
         rtype = row.get("type")
@@ -305,22 +321,25 @@ def inspect_transcript(transcript_path: Path) -> dict:
             last_meaningful_type = rtype
 
         if rtype == "USER_INPUT" and not last_user_text:
-            content = row.get("content") or ""
+            content = row.get("content") if isinstance(row.get("content"), str) else ""
             m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
             last_user_text = (m.group(1) if m else content).strip().lower()
 
         if rtype == "PLANNER_RESPONSE" and info["usedTokens"] == 0:
-            inp = int(row.get("input_tokens") or 0)
-            cache = int(row.get("cache_read_tokens") or 0)
+            inp = max(0, _safe_int(row.get("input_tokens"), 0))
+            cache = max(0, _safe_int(row.get("cache_read_tokens"), 0))
             if inp + cache > 0:
                 info["usedTokens"] = inp + cache
 
         if info["usedTokens"] > 0 and last_meaningful_type is not None and last_user_text:
             break
 
+    info["lastMeaningfulType"] = last_meaningful_type
     if last_meaningful_type == "CHECKPOINT":
         info["alreadyCompacted"] = True
-    elif is_compact_command(last_user_text):
+    elif last_meaningful_type == "USER_INPUT" and is_compact_command(last_user_text):
+        info["alreadyCompacted"] = True
+    elif last_meaningful_type == "PLANNER_RESPONSE" and is_compact_command(last_user_text) and info["checkpointCount"] > 0:
         info["alreadyCompacted"] = True
 
     return info
@@ -334,8 +353,8 @@ def workspace_from_uris(raw: str | None) -> str:
         if isinstance(uris, list) and uris:
             first = str(uris[0])
             if first.startswith("file://"):
-                p = first[len("file://"):]
-                if os.path.isdir(p):
+                p = urllib.parse.unquote(urllib.parse.urlparse(first).path)
+                if p and os.path.isdir(p):
                     return p
     except Exception:
         pass
@@ -437,18 +456,51 @@ def fetch_candidates(
     return candidates
 
 
-def _read_line_with_deadline(
-    stdout, buf: bytearray, deadline: float, timeout_sec: int, req_id: int,
-) -> str:
+def _write_all_with_deadline(stdin, data: bytes, deadline: float, timeout_sec: int) -> None:
     try:
-        fd = stdout.fileno()
+        fd = stdin.fileno()
     except Exception:
         fd = None
     if not isinstance(fd, int):
+        try:
+            stdin.write(data)
+        except TypeError:
+            stdin.write(data.decode("utf-8", "replace"))
+        stdin.flush()
+        return
+    view = memoryview(data)
+    written = 0
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_WRITE)
+        while written < len(data):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not sel.select(timeout=remaining):
+                raise TimeoutError(f"timeout after {timeout_sec}s writing to agy acp")
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise RuntimeError("failed writing to agy acp stdin")
+            written += n
+
+
+def _read_line_with_deadline(
+    stdout, stderr, buf: bytearray, err_buf: bytearray, deadline: float, timeout_sec: int, req_id: int,
+) -> str:
+    try:
+        out_fd = stdout.fileno()
+    except Exception:
+        out_fd = None
+    if not isinstance(out_fd, int):
         raw = stdout.readline()
         return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    try:
+        err_fd = stderr.fileno() if stderr is not None else None
+    except Exception:
+        err_fd = None
+    err_open = isinstance(err_fd, int)
     with selectors.DefaultSelector() as sel:
-        sel.register(fd, selectors.EVENT_READ)
+        sel.register(out_fd, selectors.EVENT_READ, "out")
+        if err_open:
+            sel.register(err_fd, selectors.EVENT_READ, "err")
         while True:
             nl = buf.find(b"\n")
             if nl != -1:
@@ -458,22 +510,39 @@ def _read_line_with_deadline(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"timeout after {timeout_sec}s waiting for id={req_id}")
-            if not sel.select(timeout=remaining):
+            events = sel.select(timeout=remaining)
+            if not events:
                 raise TimeoutError(f"timeout after {timeout_sec}s waiting for id={req_id}")
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                if buf:
-                    line = bytes(buf)
-                    buf.clear()
-                    return line.decode("utf-8", "replace")
-                return ""
-            buf.extend(chunk)
+            for key, _ in events:
+                chunk = os.read(key.fd, 4096)
+                if key.data == "err":
+                    if not chunk:
+                        sel.unregister(key.fd)
+                    else:
+                        err_buf.extend(chunk)
+                        if len(err_buf) > 8192:
+                            del err_buf[:-8192]
+                else:
+                    if not chunk:
+                        if buf:
+                            line = bytes(buf)
+                            buf.clear()
+                            return line.decode("utf-8", "replace")
+                        return ""
+                    buf.extend(chunk)
 
 
-def _terminate_proc(proc: subprocess.Popen) -> None:
+def _terminate_proc(proc: subprocess.Popen, graceful: bool = False) -> None:
     pid = getattr(proc, "pid", None)
+    valid_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    if graceful:
+        try:
+            proc.wait(timeout=2)
+            return
+        except Exception:
+            pass
     try:
-        if isinstance(pid, int):
+        if valid_pid:
             try:
                 os.killpg(pid, signal.SIGTERM)
             except OSError:
@@ -482,7 +551,7 @@ def _terminate_proc(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
     except Exception:
         try:
-            if isinstance(pid, int):
+            if valid_pid:
                 try:
                     os.killpg(pid, signal.SIGKILL)
                 except OSError:
@@ -504,30 +573,35 @@ def run_acp_compact(
     )
     deadline = time.monotonic() + COMPACT_TIMEOUT_SEC
     buf = bytearray()
+    err_buf = bytearray()
+    succeeded = False
 
     def send(msg: dict) -> None:
         assert proc.stdin is not None
-        payload = json.dumps(msg) + "\n"
-        try:
-            proc.stdin.write(payload.encode("utf-8"))
-        except TypeError:
-            proc.stdin.write(payload)
-        proc.stdin.flush()
+        _write_all_with_deadline(proc.stdin, (json.dumps(msg) + "\n").encode("utf-8"), deadline, COMPACT_TIMEOUT_SEC)
 
     def recv_until(req_id: int) -> dict:
         assert proc.stdout is not None
         while True:
-            line = _read_line_with_deadline(proc.stdout, buf, deadline, COMPACT_TIMEOUT_SEC, req_id)
+            line = _read_line_with_deadline(proc.stdout, proc.stderr, buf, err_buf, deadline, COMPACT_TIMEOUT_SEC, req_id)
             if not line:
-                err_raw = proc.stderr.read() if proc.stderr else b""
-                err = (err_raw.decode("utf-8", "replace") if isinstance(err_raw, bytes) else str(err_raw))[:300]
+                err = err_buf.decode("utf-8", "replace")[:300]
+                if not err and proc.stderr is not None:
+                    try:
+                        if not isinstance(proc.stderr.fileno(), int):
+                            raw_e = proc.stderr.read()
+                            err = (raw_e.decode("utf-8", "replace") if isinstance(raw_e, bytes) else str(raw_e))[:300]
+                    except Exception:
+                        pass
                 raise RuntimeError(f"EOF from agy acp: {err}")
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if obj.get("id") == req_id:
-                if "error" in obj:
+            if not isinstance(obj, dict) or "method" in obj:
+                continue
+            if type(obj.get("id")) is int and obj.get("id") == req_id and ("result" in obj or "error" in obj):
+                if obj.get("error") is not None:
                     raise RuntimeError(f"ACP error on id={req_id}: {obj['error']}")
                 return obj
 
@@ -538,6 +612,7 @@ def run_acp_compact(
         recv_until(2)
         send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": cid, "prompt": [{"type": "text", "text": prompt_text}]}})
         res = recv_until(3)
+        succeeded = True
         return True, json.dumps(res.get("result") or {})[:200]
     except Exception as exc:
         return False, str(exc)[:300]
@@ -548,7 +623,7 @@ def run_acp_compact(
                     stream.close()
                 except Exception:
                     pass
-        _terminate_proc(proc)
+        _terminate_proc(proc, graceful=succeeded)
 
 
 def schedule_delayed_compact(
@@ -604,12 +679,12 @@ def _resolve_stop_transcript(
                 break
 
     try:
-        parts = transcript_path.resolve().parts
-        if "brain" in parts:
-            idx = parts.index("brain")
-            if idx >= 2:
-                app_root = Path(*parts[:idx])
-                return transcript_path, app_root.parent, app_root.name
+        parts = Path(os.path.normpath(str(transcript_path.expanduser()))).parts
+        brain_indices = [i for i, part in enumerate(parts) if part == "brain" and i >= 2]
+        if brain_indices:
+            idx = brain_indices[-1]
+            app_root = Path(*parts[:idx])
+            return transcript_path, app_root.parent, app_root.name
     except Exception:
         pass
     return transcript_path, gemini_dir, resolved_app_dir
@@ -674,6 +749,40 @@ def handle_stop_hook(
     return 0
 
 
+def _recheck_candidate_live(
+    gemini_dir: Path, app_dir: str, cand: dict, args: argparse.Namespace,
+) -> tuple[bool, int, str]:
+    tp = cand["transcriptPath"]
+    live_now = time.time()
+    if not args.conversation and _is_recently_modified(tp, live_now, 15):
+        return False, 0, "transcript recently modified"
+    live_info = inspect_transcript(tp)
+    if live_info["alreadyCompacted"]:
+        return False, live_info["checkpointCount"], "already compacted"
+    summary_db = gemini_dir / app_dir / "conversation_summaries.db"
+    if summary_db.is_file():
+        db_uri = f"file:{urllib.parse.quote(str(summary_db), safe='/')}?mode=ro"
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(db_uri, uri=True, timeout=5.0)
+            row = con.execute(
+                "SELECT status, not_fully_idle, step_count FROM conversation_summaries WHERE conversation_id = ?",
+                (cand["conversationId"],),
+            ).fetchone()
+            if row is not None:
+                status, not_idle, step_count = row
+                if status != "CASCADE_RUN_STATUS_IDLE" or not_idle:
+                    return False, live_info["checkpointCount"], f"status={status} not_fully_idle={not_idle}"
+                if int(step_count or 0) != cand["stepCount"]:
+                    return False, live_info["checkpointCount"], f"step advanced ({cand['stepCount']} -> {step_count})"
+        except sqlite3.Error:
+            pass
+        finally:
+            if con is not None:
+                con.close()
+    return True, live_info["checkpointCount"], ""
+
+
 def _compact_candidate(
     app_dir: str, cand: dict, state: dict, now_ts: float,
     args: argparse.Namespace, gemini_dir: Path, prompt_text: str,
@@ -697,10 +806,16 @@ def _compact_candidate(
         )
         return state
 
+    still_ok, pre_ckpt_count, live_reason = _recheck_candidate_live(gemini_dir, app_dir, cand, args)
+    if not still_ok:
+        if args.verbose:
+            log(f"skip {app_dir}:{cid[:12]} ({cand['title']!r}): {live_reason}")
+        return state
+
     if (
         isinstance(prev, dict)
         and prev.get("stepCount") == cand["stepCount"]
-        and prev.get("status") in ("error", "warn_no_checkpoint")
+        and prev.get("status") in ("error", "warn_no_checkpoint", "started")
     ):
         retry_count = _safe_int(prev.get("retryCount"), 0) + 1
     else:
@@ -723,7 +838,7 @@ def _compact_candidate(
         cid, cand["cwd"], gemini_dir, app_dir, prompt_text=prompt_text,
     )
     post_info = inspect_transcript(cand["transcriptPath"])
-    verified = ok and post_info["alreadyCompacted"]
+    verified = ok and post_info["checkpointCount"] > pre_ckpt_count
 
     finished_entry = {
         **entry,

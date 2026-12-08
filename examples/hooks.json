@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "~/.local/bin/agy-idle-compact --stop-hook --app-data-dir antigravity,antigravity-cli --immediate-delay 240 --hard-tokens 650000 --max-checkpoints 3",
+        "command": "~/.local/bin/agy-idle-compact --stop-hook --app-data-dir antigravity,antigravity-cli --immediate-tokens 400000 --immediate-delay 240 --hard-tokens 650000 --max-checkpoints 3",
         "timeout": 5
       }
     ]

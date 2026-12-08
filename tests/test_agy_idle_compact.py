@@ -437,7 +437,7 @@ for line in sys.stdin:
         self.assertEqual(mod.should_skip_from_state(None, 10, now, 2, 600), (False, ""))
         self.assertEqual(mod.should_skip_from_state({"stepCount": 9, "status": "ok"}, 10, now, 2, 600), (False, ""))
         self.assertEqual(mod.should_skip_from_state({"stepCount": 10, "status": "ok"}, 10, now, 2, 600), (True, "already ok at step 10"))
-        self.assertEqual(mod.should_skip_from_state({"stepCount": 10, "status": "started"}, 10, now, 2, 600), (True, "already started at step 10"))
+        self.assertEqual(mod.should_skip_from_state({"stepCount": 10, "status": "started", "attemptedAt": now - 10}, 10, now, 2, 600), (True, "already started at step 10"))
         self.assertEqual(mod.should_skip_from_state({"stepCount": 10, "status": "error", "retryCount": 0, "finishedAt": now - 100}, 10, now, 2, 600), (True, "retry cooldown"))
         self.assertEqual(mod.should_skip_from_state({"stepCount": 10, "status": "error", "retryCount": 0, "finishedAt": now - 700}, 10, now, 2, 600), (False, ""))
         self.assertEqual(mod.should_skip_from_state({"stepCount": 10, "status": "warn_no_checkpoint", "retryCount": 1, "finishedAt": now - 700}, 10, now, 2, 600), (False, ""))

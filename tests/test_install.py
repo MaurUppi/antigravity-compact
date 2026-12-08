@@ -54,7 +54,7 @@ class TestInstallAndTemplates(unittest.TestCase):
     def test_systemd_service_uses_cli_args_without_env_vars(self):
         svc = (REPO / "systemd" / "agy-idle-compact.service").read_text(encoding="utf-8")
         expected_exec = (
-            "ExecStart=%h/.local/bin/agy-idle-compact "
+            'ExecStart="%h/.local/bin/agy-idle-compact" '
             "--verbose --app-data-dir antigravity,antigravity-cli "
             "--min-tokens 150000 --immediate-tokens 400000 "
             "--immediate-delay 240 --hard-tokens 650000 "
@@ -71,7 +71,7 @@ class TestInstallAndTemplates(unittest.TestCase):
         self.assertEqual(
             stop_hooks[0]["command"],
             "~/.local/bin/agy-idle-compact --stop-hook --app-data-dir antigravity,antigravity-cli "
-            "--immediate-delay 240 --hard-tokens 650000 --max-checkpoints 3",
+            "--immediate-tokens 400000 --immediate-delay 240 --hard-tokens 650000 --max-checkpoints 3",
         )
 
     def test_install_dry_run_status_and_uninstall_preserve_user_files(self):
@@ -126,8 +126,8 @@ class TestInstallAndTemplates(unittest.TestCase):
             self.assertEqual(
                 stop_cmd,
                 f"{fake_home}/.local/bin/agy-idle-compact --stop-hook "
-                "--app-data-dir antigravity,antigravity-cli --immediate-delay 240 "
-                "--hard-tokens 650000 --max-checkpoints 3",
+                "--app-data-dir antigravity,antigravity-cli --immediate-tokens 400000 "
+                "--immediate-delay 240 --hard-tokens 650000 --max-checkpoints 3",
             )
 
             # --status output
@@ -192,6 +192,7 @@ class TestInstallAndTemplates(unittest.TestCase):
                     str(home_path / ".local" / "bin" / "agy-idle-compact"),
                     "--stop-hook",
                     "--app-data-dir", "antigravity,antigravity-cli",
+                    "--immediate-tokens", "400000",
                     "--immediate-delay", "240",
                     "--hard-tokens", "650000",
                     "--max-checkpoints", "3",
@@ -231,6 +232,31 @@ class TestInstallAndTemplates(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(res.returncode, 2, msg=f"expected exit 2 for {flag}")
+
+    def test_install_handles_corrupt_hooks_and_upgrades_legacy_plist(self):
+        with tempfile.TemporaryDirectory() as fake_home:
+            home_path = pathlib.Path(fake_home)
+            cfg_dir = home_path / ".gemini" / "config"
+            cfg_dir.mkdir(parents=True)
+            hooks_path = cfg_dir / "hooks.json"
+            hooks_path.write_text("{bad json", encoding="utf-8")
+            env = os.environ.copy()
+            env["HOME"] = fake_home
+
+            res = subprocess.run(
+                ["bash", str(REPO / "install.sh"), "--no-scheduler"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("invalid JSON", res.stderr)
+            self.assertEqual(list(cfg_dir.glob("hooks.json.bak-*")), [])
+
+            un = subprocess.run(
+                ["bash", str(REPO / "install.sh"), "--uninstall", "--no-scheduler"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(un.returncode, 0, msg=un.stderr)
+            self.assertIn("warning: skipping unreadable", un.stderr)
 
 
 if __name__ == "__main__":

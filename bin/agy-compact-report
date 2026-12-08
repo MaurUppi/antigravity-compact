@@ -154,20 +154,35 @@ def find_transcript(gemini_dir: Path, app_dirs: list[str], cid: str) -> tuple[st
 
 
 def read_transcript_rows(path: Path) -> list[dict]:
+    rows: list[dict] = []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                rtype = obj.get("type")
+                if rtype == "PLANNER_RESPONSE":
+                    rows.append({
+                        "type": rtype, "step_index": obj.get("step_index"),
+                        "input_tokens": obj.get("input_tokens"),
+                        "cache_read_tokens": obj.get("cache_read_tokens"),
+                    })
+                elif rtype in ("USER_INPUT", "CHECKPOINT"):
+                    rows.append({
+                        "type": rtype, "step_index": obj.get("step_index"),
+                        "created_at": obj.get("created_at"),
+                        "output_tokens": obj.get("output_tokens"),
+                        "content": obj.get("content"),
+                    })
     except OSError:
         return []
-    rows: list[dict] = []
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                rows.append(obj)
-        except json.JSONDecodeError:
-            continue
     return rows
 
 
@@ -195,9 +210,22 @@ def _unwrap_user_input(content: object) -> str:
     return (m.group(1) if m else raw).strip()
 
 
+def _strip_code_and_urls(text: str) -> str:
+    cleaned = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    return re.sub(r"https?://\S+", " ", cleaned)
+
+
+def _cjk_stats(text: str) -> tuple[float, int]:
+    cleaned = _strip_code_and_urls(text)
+    non_ws = sum(1 for ch in cleaned if not ch.isspace())
+    if not non_ws:
+        return 0.0, 0
+    cjk_count = len(CJK_RE.findall(cleaned))
+    return cjk_count / non_ws, cjk_count
+
+
 def _cjk_ratio(text: str) -> float:
-    non_ws = sum(1 for ch in text if not ch.isspace())
-    return (len(CJK_RE.findall(text)) / non_ws) if non_ws else 0.0
+    return _cjk_stats(text)[0]
 
 
 def _extract_savings(rows: list[dict], ckpt_idx: int, low_saving_ratio: float) -> dict:
@@ -220,17 +248,21 @@ def _extract_timing(
 ) -> dict:
     ckpt_ts = parse_timestamp(rows[ckpt_idx].get("created_at")) or fallback_ts
     next_user_ts: float | None = None
+    has_followup = False
     for row in rows[ckpt_idx + 1:]:
         if row.get("type") != "USER_INPUT":
             continue
         text = _unwrap_user_input(row.get("content"))
         if text and not COMPACT_CMD_RE.match(text):
+            has_followup = True
             next_user_ts = parse_timestamp(row.get("created_at"))
             break
     resume_sec: float | None = None
     if next_user_ts is not None and ckpt_ts is not None:
         resume_sec = round(max(0.0, next_user_ts - ckpt_ts), 1)
         label = "premature" if resume_sec <= premature_sec else "healthy"
+    elif has_followup:
+        label = "pending"
     elif ckpt_ts is not None and (now_ts - ckpt_ts) >= dormant_hours * 3600:
         label = "dormant"
     else:
@@ -239,12 +271,19 @@ def _extract_timing(
 
 
 def _extract_summary_body(raw: str) -> str:
-    lower = raw.lower()
-    end = lower.rfind("</summary>")
-    if end != -1:
-        start = lower.rfind("<summary>", 0, end)
-        if start != -1:
-            return raw[start + len("<summary>"):end].strip()
+    open_lines = list(re.finditer(r"^[ \t]*<summary>[ \t]*$", raw, re.IGNORECASE | re.MULTILINE))
+    close_lines = list(re.finditer(r"^[ \t]*</summary>[ \t]*$", raw, re.IGNORECASE | re.MULTILINE))
+    if open_lines:
+        start = open_lines[0].end()
+        matching_closes = [m.start() for m in close_lines if m.start() >= start]
+        end = matching_closes[-1] if matching_closes else len(raw)
+        return raw[start:end].strip()
+    closes = list(re.finditer(r"</summary>", raw, re.IGNORECASE))
+    if closes:
+        end = closes[-1].start()
+        opens = [m.end() for m in re.finditer(r"<summary>", raw, re.IGNORECASE) if m.end() <= end]
+        if opens:
+            return raw[opens[-1]:end].strip()
     return raw.strip()
 
 
@@ -256,12 +295,13 @@ def _extract_quality(rows: list[dict], ckpt_idx: int) -> dict:
         t for r in rows[:ckpt_idx] if r.get("type") == "USER_INPUT"
         for t in (_unwrap_user_input(r.get("content")),) if t and not COMPACT_CMD_RE.match(t)
     )
-    user_cjk, sum_cjk = _cjk_ratio(user_joined), _cjk_ratio(summary)
+    user_cjk, user_cjk_cnt = _cjk_stats(user_joined)
+    sum_cjk, _ = _cjk_stats(summary)
     drift: str | None = None
     if user_joined and summary:
         if user_cjk >= 0.15 and sum_cjk < 0.05:
             drift = "zh->en"
-        elif user_cjk < 0.02 and sum_cjk >= 0.15:
+        elif user_cjk < 0.02 and user_cjk_cnt < 5 and sum_cjk >= 0.15:
             drift = "en->zh"
     phrases = sorted({hit.group(0) for hit in FORBIDDEN_RE.finditer(summary)})
     return {
